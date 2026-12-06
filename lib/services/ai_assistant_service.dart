@@ -6,7 +6,11 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 
 import '../utils/app_logger.dart';
-import '../utils/app_path.dart';
+import 'database/app_database.dart';
+import 'database/schema.dart';
+import 'repositories/ai_repository.dart';
+import 'repositories/class_repository.dart';
+import 'repositories/config_repository.dart';
 
 /// AI 学习助手服务（教师端）
 ///
@@ -43,19 +47,32 @@ class AiAssistantService {
   /// OpenAI 兼容服务默认模型
   static const String openAiCompatibleModel = 'gpt-4o-mini';
 
+  /// 输出格式要求：学生端与教师端都按 Markdown 渲染 AI 回复。
+  ///
+  /// 老版本保存的系统提示词里没有这条要求，请求时由 [buildSystemPrompt]
+  /// 统一兜底追加，避免升级后历史配置仍输出纯文本。
+  static const String markdownOutputInstruction =
+      '输出格式要求：请使用 Markdown 排版——标题用 ###，要点用有序或无序列表，'
+      '代码必须放在 ``` 代码块中并标注语言，重点内容可用 **加粗**，不要输出整段纯文本。';
+
   /// 默认系统提示词
   static const String defaultSystemPrompt = '你是「信息科技」课堂的 AI 学习助手，面向初中学生。\n'
       '回答要求：\n'
       '1. 使用简洁易懂的中文，先给结论，再解释原因；\n'
       '2. 涉及代码时给出完整可运行的示例，并逐行注释；\n'
       '3. 回答尽量控制在 400 字以内，条理清晰，必要时分点说明；\n'
-      '4. 不讨论与学习无关的闲聊话题，礼貌地引导学生回到学习内容。';
+      '4. 不讨论与学习无关的闲聊话题，礼貌地引导学生回到学习内容；\n'
+      '5. 使用 Markdown 排版（标题 / 列表 / 代码块），便于学生阅读。';
 
   /// 单条提问最大长度（字符）
   static const int maxMessageLength = 2000;
 
   /// 每个学生保留的历史消息条数上限
   static const int maxHistoryPerStudent = 200;
+
+  /// 历史记录 id 的自增序号：Windows 下 DateTime.now() 的实际分辨率可能只有
+  /// 1~15ms，仅用时间戳会让同一时刻的两条消息生成相同 id，被 INSERT OR IGNORE 吞掉。
+  static int _historyIdSeq = 0;
 
   /// 上游请求超时（大模型响应较慢，需放宽）
   static const Duration requestTimeout = Duration(seconds: 90);
@@ -77,35 +94,45 @@ class AiAssistantService {
   /// 共享 HTTP Client，避免每次请求新建连接
   final http.Client _client = http.Client();
 
+  /// 整文档配置仓库（AI 配置）
+  final ConfigRepository _configRepo = ConfigRepository.instance;
+
+  /// AI 历史与配额仓库
+  final AiRepository _aiRepo = AiRepository.instance;
+
   /// 当前配置（内存镜像，落盘见 [configPath]）
   Map<String, dynamic> _config = defaultConfig();
 
   /// 每日配额：日期(yyyy-MM-dd) -> { studentId -> 已用次数 }
   Map<String, Map<String, int>> _quotas = {};
 
-  /// 配额文件锁（串行化读改写）
-  Future<void>? _quotaLock;
-
   /// 历史文件锁（串行化读改写，避免并发丢失记录）
   Future<void>? _historyLock;
 
   // ============ 路径 ============
 
-  /// 测试用目录覆盖：非空时配置与历史都读写该目录，
-  /// 避免测试污染真实的 information/manage 数据。
+  /// 测试用数据库路径覆盖：非空时把数据库指向该文件，
+  /// 避免测试污染真实的 information/teacher.db。
   static String? manageDirOverride;
 
-  String get _manageDir =>
-      manageDirOverride ?? path.join(AppPath.informationDir, 'manage');
+  /// 应用测试覆盖（由 [manageDirOverride] 推导数据库路径）
+  static void applyTestOverride() {
+    final override = manageDirOverride;
+    if (override == null || override.isEmpty) return;
+    final dir = Directory(override);
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    AppDatabase.instance.overridePath =
+        path.join(override, 'ai_test.db');
+  }
 
-  /// AI 配置文件路径
-  String get configPath => path.join(_manageDir, 'ai_config.json');
+  /// AI 配置的逻辑标识（实际存储于 SQLite config_kv 表）
+  String get configPath => 'db:ai_config';
 
-  /// AI 对话历史文件路径
-  String get historyPath => path.join(_manageDir, 'ai_history.json');
+  /// AI 对话历史的逻辑标识（实际存储于 SQLite ai_history 表）
+  String get historyPath => 'db:ai_history';
 
-  /// 每日配额文件路径（独立存储，避免学生清空历史后配额被重置）
-  String get quotaPath => path.join(_manageDir, 'ai_quota.json');
+  /// 每日配额的逻辑标识（实际存储在 SQLite `students.ai_quota_*` 列）
+  String get quotaPath => 'db:students.ai_quota';
 
   // ============ 默认配置 ============
 
@@ -133,6 +160,17 @@ class AiAssistantService {
   /// 服务商对应的默认模型
   static String defaultModelFor(String provider) =>
       provider == providerDeepSeek ? deepSeekModel : openAiCompatibleModel;
+
+  /// 组装最终系统提示词
+  ///
+  /// 教师自定义提示词未提到 Markdown 时自动追加输出格式要求，
+  /// 保证学生端 / 教师端的 Markdown 渲染有内容可排；已提到则尊重教师配置。
+  static String buildSystemPrompt(String configuredPrompt) {
+    final prompt = configuredPrompt.trim();
+    if (prompt.toLowerCase().contains('markdown')) return prompt;
+    if (prompt.isEmpty) return markdownOutputInstruction;
+    return '$prompt\n\n$markdownOutputInstruction';
+  }
 
   // ============ 配置读取 ============
 
@@ -197,41 +235,23 @@ class AiAssistantService {
   /// 加载配置 + 确保历史文件存在（教师端启动时调用）
   Future<void> init() async {
     try {
-      final file = File(configPath);
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = json.decode(content);
-        if (data is Map<String, dynamic>) {
-          // 老配置文件缺少新字段时用默认值补齐
-          _config = {...defaultConfig(), ...data};
-        }
+      final data = await _configRepo.read(DbSchema.configAi);
+      if (data != null) {
+        // 老配置缺少新字段时用默认值补齐
+        _config = {...defaultConfig(), ...data};
       } else {
         await saveConfig(_config);
-        AppLogger.log('AI 配置文件不存在，已创建默认配置');
+        AppLogger.log('AI 配置不存在，已创建默认配置');
       }
     } catch (e) {
       AppLogger.log('加载 AI 配置失败，使用默认配置: $e');
       _config = defaultConfig();
     }
 
-    try {
-      final historyFile = File(historyPath);
-      if (!await historyFile.exists()) {
-        final dir = Directory(_manageDir);
-        if (!await dir.exists()) await dir.create(recursive: true);
-        await historyFile.writeAsString(
-            const JsonEncoder.withIndent('  ').convert({'records': []}),
-            flush: true);
-        AppLogger.log('AI 历史文件不存在，已创建空文件');
-      }
-    } catch (e) {
-      AppLogger.log('初始化 AI 历史文件失败: $e');
-    }
-
     AppLogger.log('AI 助手配置: enabled=$enabled, provider=$provider, '
         'model=$model, hasKey=$hasApiKey');
 
-    // 加载每日配额（独立文件）
+    // 加载每日配额（仅今日）
     await _loadQuotas();
   }
 
@@ -259,122 +279,69 @@ class AiAssistantService {
   Map<String, int> todayUsage() =>
       Map<String, int>.unmodifiable(_quotas[_todayKey()] ?? const {});
 
-  /// 加载配额文件（自动清理非今日的数据，防止文件无限增长）
+  /// 加载今日配额（历史日期数据由数据库清理）
   Future<void> _loadQuotas() async {
     try {
-      final file = File(quotaPath);
-      if (!await file.exists()) return;
-      final content = await file.readAsString();
-      if (content.trim().isEmpty) return;
-      final data = json.decode(content);
-      if (data is Map && data['quotas'] is Map) {
-        final raw = data['quotas'] as Map;
-        final loaded = <String, Map<String, int>>{};
-        for (final entry in raw.entries) {
-          if (entry.value is! Map) continue;
-          final day = entry.key.toString();
-          final students = <String, int>{};
-          for (final s in (entry.value as Map).entries) {
-            final count = (s.value as num?)?.toInt() ?? 0;
-            if (count > 0) students[s.key.toString()] = count;
-          }
-          if (students.isNotEmpty) loaded[day] = students;
-        }
-        // 只保留今日，历史日期直接丢弃
-        final today = _todayKey();
-        _quotas = {
-          if (loaded.containsKey(today)) today: loaded[today]!
-        };
-        if (loaded.length != _quotas.length) {
-          // 有旧日期被清理，回写一次
-          await _saveQuotas();
-        }
-        AppLogger.log('已加载 AI 每日配额，今日已用学生数: '
-            '${_quotas[today]?.length ?? 0}');
-      }
+      final today = _todayKey();
+      // 清理历史日期的配额，避免数据无限增长
+      await _aiRepo.purgeQuotasBefore(today);
+      final used = await _aiRepo.quotasOfDay(today);
+      _quotas = {if (used.isNotEmpty) today: used};
+      AppLogger.log('已加载 AI 每日配额，今日已用学生数: ${used.length}');
     } catch (e) {
       AppLogger.log('加载 AI 配额失败: $e');
       _quotas = {};
     }
   }
 
-  /// 保存配额文件（只写今日数据）
-  Future<bool> _saveQuotas() async {
-    try {
-      final dir = Directory(_manageDir);
-      if (!await dir.exists()) await dir.create(recursive: true);
-      final file = File(quotaPath);
-      final tempFile = File('${file.path}.tmp');
-      final jsonString = const JsonEncoder.withIndent('  ').convert({
-        'quotas': _quotas,
-      });
-      await tempFile.writeAsString(jsonString, flush: true);
-      json.decode(await tempFile.readAsString());
-      await tempFile.rename(file.path);
-      return true;
-    } catch (e) {
-      AppLogger.log('保存 AI 配额失败: $e');
-      return false;
-    }
-  }
-
   /// 原子地「检查 + 扣减」一次配额（一发起就扣）。
   ///
   /// 返回 null 表示扣减成功；返回字符串表示配额已用完（可直接展示给学生）。
-  /// 检查与扣减在同一把锁内完成，避免并发请求同时通过检查。
+  /// SQLite 下由 `UPDATE ... WHERE used < limit` 保证并发安全，无需外层锁。
   Future<String?> _tryConsumeQuota(String studentId) async {
-    return _withQuotaLock(() async {
-      final today = _todayKey();
-      final dayMap = _quotas.putIfAbsent(today, () => <String, int>{});
-      final used = dayMap[studentId] ?? 0;
-      if (used >= maxRequestsPerDay) {
+    try {
+      final error = await _aiRepo.tryConsumeQuota(
+        _todayKey(),
+        studentId,
+        maxRequestsPerDay,
+      );
+      if (error != null) {
+        final used = maxRequestsPerDay;
         return '今日 AI 提问次数已用完（$used/$maxRequestsPerDay），明天再来吧';
       }
-      dayMap[studentId] = used + 1;
-      // 只保留今日，避免跨天数据堆积
-      _quotas = {today: dayMap};
-      await _saveQuotas();
+      // 同步内存镜像，供 UI 展示
+      final today = _todayKey();
+      final dayMap = _quotas.putIfAbsent(today, () => <String, int>{});
+      dayMap[studentId] = (dayMap[studentId] ?? 0) + 1;
       return null;
-    });
+    } catch (e) {
+      AppLogger.log('扣减 AI 配额失败: $e');
+      return 'AI 配额校验失败，请稍后重试';
+    }
   }
 
   /// 退还一次配额（仅用于教师端配置类错误，学生无法避免）
   Future<void> _refundQuota(String studentId) async {
-    await _withQuotaLock(() async {
-      final today = _todayKey();
-      final dayMap = _quotas[today];
-      if (dayMap == null) return;
-      final used = dayMap[studentId] ?? 0;
-      if (used <= 0) return;
-      dayMap[studentId] = used - 1;
-      if (dayMap[studentId] == 0) dayMap.remove(studentId);
-      _quotas = {today: dayMap};
-      await _saveQuotas();
+    try {
+      await _aiRepo.refundQuota(_todayKey(), studentId);
+      final dayMap = _quotas[_todayKey()];
+      if (dayMap != null) {
+        final used = dayMap[studentId] ?? 0;
+        if (used <= 1) {
+          dayMap.remove(studentId);
+        } else {
+          dayMap[studentId] = used - 1;
+        }
+      }
       AppLogger.log('已退还 1 次 AI 配额（教师端配置错误）: $studentId');
-    });
+    } catch (e) {
+      AppLogger.log('退还 AI 配额失败: $e');
+    }
   }
 
   /// 该状态码是否属于「教师端配置错误」——这类错误应退还配额
   static bool _isTeacherConfigError(int statusCode) =>
       statusCode == 401 || statusCode == 402 || statusCode == 404;
-
-  /// 串行化配额文件的读改写
-  Future<T> _withQuotaLock<T>(Future<T> Function() action) async {
-    final previous = _quotaLock;
-    final current = Completer<void>();
-    _quotaLock = current.future;
-    if (previous != null) {
-      await previous.catchError((_) {});
-    }
-    try {
-      return await action();
-    } finally {
-      if (!current.isCompleted) current.complete();
-      if (identical(_quotaLock, current.future)) {
-        _quotaLock = null;
-      }
-    }
-  }
 
   // ============ 配置保存 ============
 
@@ -404,19 +371,11 @@ class AiAssistantService {
       merged['enabled'] = merged['enabled'] == true;
       merged['updated_at'] = DateTime.now().toIso8601String();
 
-      final dir = Directory(_manageDir);
-      if (!await dir.exists()) await dir.create(recursive: true);
-
-      final file = File(configPath);
-      final tempFile = File('${file.path}.tmp');
-      final jsonString = const JsonEncoder.withIndent('  ').convert(merged);
-      await tempFile.writeAsString(jsonString, flush: true);
-      // 写入后先校验 JSON，再替换正式文件
-      json.decode(await tempFile.readAsString());
-      await tempFile.rename(file.path);
+      final ok = await _configRepo.write(DbSchema.configAi, merged);
+      if (!ok) return false;
 
       _config = merged;
-      AppLogger.log('AI 配置已保存: $configPath');
+      AppLogger.log('AI 配置已保存');
       return true;
     } catch (e) {
       AppLogger.log('保存 AI 配置失败: $e');
@@ -460,8 +419,9 @@ class AiAssistantService {
     required String sessionId,
   }) async {
     final history = await _recentMessages(studentId, contextMessages, sessionId);
+    final prompt = buildSystemPrompt(systemPrompt);
     return [
-      if (systemPrompt.isNotEmpty) {'role': 'system', 'content': systemPrompt},
+      if (prompt.isNotEmpty) {'role': 'system', 'content': prompt},
       ...history,
       {'role': 'user', 'content': message.trim()},
     ];
@@ -908,28 +868,20 @@ class AiAssistantService {
     final hasClass = classId != null && classId.isNotEmpty;
 
     return _withHistoryLock(() async {
-      final records = await _readHistoryRecords();
-      // 两个条件都不传 => 清空全部
-      final kept = (hasStudent || hasClass)
-          ? records.where((r) {
-              if (hasStudent && r['student_id']?.toString() == studentId) {
-                return false;
-              }
-              if (hasClass && r['class_id']?.toString() == classId) {
-                return false;
-              }
-              return true;
-            }).toList()
-          : <Map<String, dynamic>>[];
-
-      final removed = records.length - kept.length;
-      if (removed == 0) return true;
-      final written = await _writeHistoryRecords(kept);
-      if (written) {
-        AppLogger.log('已清空 AI 历史记录 $removed 条 '
-            '(student=$studentId, class=$classId)');
+      try {
+        final removed = await _aiRepo.clearHistory(
+          studentId: hasStudent ? studentId : null,
+          classId: hasClass ? classId : null,
+        );
+        if (removed > 0) {
+          AppLogger.log('已清空 AI 历史记录 $removed 条 '
+              '(student=$studentId, class=$classId)');
+        }
+        return true;
+      } catch (e) {
+        AppLogger.log('清空 AI 历史失败: $e');
+        return false;
       }
-      return written;
     });
   }
 
@@ -943,6 +895,240 @@ class AiAssistantService {
     }
     final list = ids.toList()..sort();
     return list;
+  }
+
+  // ============ 统计（教师端「统计 → AI 助手」） ============
+  /// 统计结果的时间范围标签（[days] = 0 表示全部）
+  static String rangeLabel(int days) {
+    if (days <= 0) return '全部';
+    return '近 $days 天';
+  }
+
+  /// 自定义日期范围的展示标签（[end] 为开区间，展示时回退一天）
+  static String formatRangeLabel({
+    required int days,
+    String? start,
+    String? end,
+  }) {
+    final hasCustom =
+        (start ?? '').trim().isNotEmpty && (end ?? '').trim().isNotEmpty;
+    if (!hasCustom) return rangeLabel(days);
+    final startLabel = _shortDate(start!);
+    final endLabel = _shortDate(end!, endExclusive: true);
+    return startLabel == endLabel ? startLabel : '$startLabel ~ $endLabel';
+  }
+
+  /// ISO 时间转 yyyy-MM-dd（[endExclusive] 为 true 时回退一天）
+  static String _shortDate(String iso, {bool endExclusive = false}) {
+    try {
+      var dt = DateTime.parse(iso);
+      if (endExclusive) dt = dt.subtract(const Duration(days: 1));
+      return '${dt.year}-${dt.month.toString().padLeft(2, '0')}-'
+          '${dt.day.toString().padLeft(2, '0')}';
+    } catch (_) {
+      return iso;
+    }
+  }
+
+  /// 组装 AI 使用统计
+  ///
+  /// [days] 为 0 表示不限时间；[classId] 为空表示全部班级。
+  /// 传入 [start] / [end]（ISO，左闭右开）时优先使用自定义日期范围，
+  /// 与统计页顶部日期筛选保持一致。
+  /// 返回结构与 `/api/ai/stats` 一致（含补零后的每日序列）。
+  Future<Map<String, dynamic>> loadStatistics({
+    String? classId,
+    int days = 7,
+    String? start,
+    String? end,
+  }) async {
+    final normalizedClass = (classId ?? '').trim();
+    final today = DateTime.now();
+    final todayKey = _todayKey();
+
+    final customStart = (start ?? '').trim();
+    final customEnd = (end ?? '').trim();
+    final hasCustom = customStart.isNotEmpty && customEnd.isNotEmpty;
+
+    // 时间范围：[start, end) 左闭右开，直接用 ISO 字符串比较
+    String? rangeStart;
+    String? rangeEnd;
+    if (hasCustom) {
+      rangeStart = customStart;
+      rangeEnd = customEnd;
+    } else if (days > 0) {
+      final from = DateTime(today.year, today.month, today.day)
+          .subtract(Duration(days: days - 1));
+      final to = DateTime(today.year, today.month, today.day)
+          .add(const Duration(days: 1));
+      rangeStart = from.toIso8601String();
+      rangeEnd = to.toIso8601String();
+    }
+    final label = hasCustom
+        ? formatRangeLabel(days: days, start: customStart, end: customEnd)
+        : rangeLabel(days);
+
+    final overviewRow = await _aiRepo.statsOverview(
+      classId: normalizedClass,
+      start: rangeStart,
+      end: rangeEnd,
+    );
+    final dailyRows = await _aiRepo.statsDaily(
+      classId: normalizedClass,
+      start: rangeStart,
+      end: rangeEnd,
+    );
+    final studentRows = await _aiRepo.statsByStudent(
+      classId: normalizedClass,
+      start: rangeStart,
+      end: rangeEnd,
+    );
+    final modelRows = await _aiRepo.statsByModel(
+      classId: normalizedClass,
+      start: rangeStart,
+      end: rangeEnd,
+    );
+
+    // 今日：提问数 / 活跃学生数（与时间范围无关，始终统计今天）
+    final todayStart = DateTime(today.year, today.month, today.day)
+        .toIso8601String();
+    final todayEnd = DateTime(today.year, today.month, today.day)
+        .add(const Duration(days: 1))
+        .toIso8601String();
+    final todayOverview = await _aiRepo.statsOverview(
+      classId: normalizedClass,
+      start: todayStart,
+      end: todayEnd,
+    );
+
+    // 今日配额（students.ai_quota_day 只保留当天）
+    final quotaMap = await _aiRepo.statsQuotaOfDay(
+      todayKey,
+      classId: normalizedClass,
+    );
+
+    // 班级人数：指定班级取该班人数，全部班级取总数
+    int classStudentCount;
+    try {
+      final counts = await ClassRepository.instance.studentCounts();
+      classStudentCount = normalizedClass.isEmpty
+          ? counts.values.fold<int>(0, (sum, value) => sum + value)
+          : counts[normalizedClass] ?? 0;
+    } catch (e) {
+      AppLogger.log('统计 AI 使用情况时读取班级人数失败: $e');
+      classStudentCount = 0;
+    }
+
+    final questionCount = (overviewRow['question_count'] as int?) ?? 0;
+    final studentCount = (overviewRow['student_count'] as int?) ?? 0;
+    final sessionCount = (overviewRow['session_count'] as int?) ?? 0;
+    final todayQuotaUsed =
+        quotaMap.values.fold<int>(0, (sum, value) => sum + value);
+
+    // 学生排行补上今日配额
+    final students = studentRows.map((row) {
+      final studentId = row['student_id']?.toString() ?? '';
+      return <String, dynamic>{
+        ...row,
+        'today_used': quotaMap[studentId] ?? 0,
+        'quota_limit': maxRequestsPerDay,
+      };
+    }).toList();
+
+    return <String, dynamic>{
+      'config': {
+        'enabled': enabled,
+        'has_api_key': hasApiKey,
+        'model': model,
+        'daily_limit': maxRequestsPerDay,
+      },
+      'range': {
+        'days': days,
+        'label': label,
+        'start': rangeStart ?? '',
+        'end': rangeEnd ?? '',
+      },
+      'overview': {
+        ...overviewRow,
+        'class_student_count': classStudentCount,
+        'today_question_count':
+            (todayOverview['question_count'] as int?) ?? 0,
+        'today_student_count': (todayOverview['student_count'] as int?) ?? 0,
+        'today_quota_used': todayQuotaUsed,
+        // 今日配额总量 = 每人上限 × 班级人数（全部班级则为所有班级人数）
+        'today_quota_limit': maxRequestsPerDay * classStudentCount,
+        'avg_questions_per_student': studentCount > 0
+            ? double.parse((questionCount / studentCount).toStringAsFixed(1))
+            : 0.0,
+        'avg_questions_per_session': sessionCount > 0
+            ? double.parse((questionCount / sessionCount).toStringAsFixed(1))
+            : 0.0,
+      },
+      'daily': hasCustom
+          ? _fillDailyGapsBetween(dailyRows, start: rangeStart!, end: rangeEnd!)
+          : _fillDailyGaps(dailyRows, days: days, today: today),
+      'students': students,
+      'models': modelRows,
+    };
+  }
+
+  /// 补零每日序列：保证柱状图日期连续（近 N 天固定 N 个点）
+  List<Map<String, dynamic>> _fillDailyGaps(
+    List<Map<String, dynamic>> rows, {
+    required int days,
+    required DateTime today,
+  }) {
+    final byDate = <String, Map<String, dynamic>>{
+      for (final row in rows) row['date']?.toString() ?? '': row,
+    };
+
+    if (days <= 0) return rows;
+
+    final points = <Map<String, dynamic>>[];
+    for (var offset = days - 1; offset >= 0; offset--) {
+      final day = DateTime(today.year, today.month, today.day)
+          .subtract(Duration(days: offset));
+      final key = '${day.year}-${day.month.toString().padLeft(2, '0')}-'
+          '${day.day.toString().padLeft(2, '0')}';
+      points.add(byDate[key] ??
+          <String, dynamic>{'date': key, 'questions': 0, 'students': 0});
+    }
+    return points;
+  }
+
+  /// 补零自定义日期范围（[start, end) 左闭右开）
+  ///
+  /// 范围超过 400 天时直接返回原始结果，避免生成巨量空柱子。
+  List<Map<String, dynamic>> _fillDailyGapsBetween(
+    List<Map<String, dynamic>> rows, {
+    required String start,
+    required String end,
+  }) {
+    DateTime from;
+    DateTime to;
+    try {
+      from = DateTime.parse(start);
+      to = DateTime.parse(end);
+    } catch (_) {
+      return rows;
+    }
+
+    final byDate = <String, Map<String, dynamic>>{
+      for (final row in rows) row['date']?.toString() ?? '': row,
+    };
+
+    final points = <Map<String, dynamic>>[];
+    var cursor = DateTime(from.year, from.month, from.day);
+    final last = DateTime(to.year, to.month, to.day);
+    while (cursor.isBefore(last)) {
+      if (points.length >= 400) return rows;
+      final key = '${cursor.year}-${cursor.month.toString().padLeft(2, '0')}-'
+          '${cursor.day.toString().padLeft(2, '0')}';
+      points.add(byDate[key] ??
+          <String, dynamic>{'date': key, 'questions': 0, 'students': 0});
+      cursor = cursor.add(const Duration(days: 1));
+    }
+    return points;
   }
 
   // ============ 内部实现 ============
@@ -1006,9 +1192,11 @@ class AiAssistantService {
     DateTime createdAt,
     String sessionId,
   ) {
-    final stamp = createdAt.millisecondsSinceEpoch;
+    // 时间戳 + 自增序号保证唯一：仅用时间戳在同一时钟刻度内会重复
+    final stamp = createdAt.microsecondsSinceEpoch;
+    final seq = _historyIdSeq++;
     return {
-      'id': '${stamp}_${role}_$studentId',
+      'id': '${stamp}_${role}_${studentId}_$seq',
       'session_id': sessionId,
       'student_id': studentId,
       'student_name': studentName,
@@ -1020,77 +1208,40 @@ class AiAssistantService {
     };
   }
 
-  /// 追加历史记录（文件锁 + 原子写 + 按学生裁剪）
+  /// 追加历史记录（增量插入 + 按学生裁剪）
+  ///
+  /// 不再「读全表 → 删全表 → 写全表」：旧实现每次聊天都会清空所有学生的历史，
+  /// 一旦重新插入失败（磁盘/锁/进程中断）历史会整体丢失，且性能随历史量线性下降。
   Future<bool> _appendHistory(List<Map<String, dynamic>> newRecords) async {
+    if (newRecords.isEmpty) return true;
     return _withHistoryLock(() async {
-      final records = await _readHistoryRecords();
-      records.addAll(newRecords);
-      return _writeHistoryRecords(_pruneHistory(records));
+      try {
+        await _aiRepo.appendHistory(newRecords);
+        final studentIds = newRecords
+            .map((r) => r['student_id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toSet();
+        for (final id in studentIds) {
+          await _aiRepo.pruneStudentHistory(id, maxHistoryPerStudent);
+        }
+        return true;
+      } catch (e) {
+        AppLogger.log('写入 AI 历史失败: $e');
+        return false;
+      }
     });
   }
 
-  /// 每名学生只保留最近 [maxHistoryPerStudent] 条，整体按时间正序
-  List<Map<String, dynamic>> _pruneHistory(
-      List<Map<String, dynamic>> records) {
-    final byStudent = <String, List<Map<String, dynamic>>>{};
-    for (final record in records) {
-      final key = record['student_id']?.toString() ?? '';
-      byStudent.putIfAbsent(key, () => <Map<String, dynamic>>[]).add(record);
-    }
-
-    final kept = <Map<String, dynamic>>[];
-    for (final list in byStudent.values) {
-      if (list.length <= maxHistoryPerStudent) {
-        kept.addAll(list);
-      } else {
-        kept.addAll(list.sublist(list.length - maxHistoryPerStudent));
-      }
-    }
-    kept.sort((a, b) => (a['created_at']?.toString() ?? '')
-        .compareTo(b['created_at']?.toString() ?? ''));
-    return kept;
-  }
-
-  /// 读取历史文件（容错：文件损坏/不存在时返回空列表）
+  /// 读取全部历史记录（来自 SQLite）
   Future<List<Map<String, dynamic>>> _readHistoryRecords() async {
     try {
-      final file = File(historyPath);
-      if (!await file.exists()) return [];
-      final content = await file.readAsString();
-      if (content.trim().isEmpty) return [];
-      final data = json.decode(content);
-      if (data is Map && data['records'] is List) {
-        return (data['records'] as List)
-            .whereType<Map>()
-            .map((r) => Map<String, dynamic>.from(r))
-            .toList();
-      }
-      return [];
+      return await _aiRepo.allHistory();
     } catch (e) {
       AppLogger.log('读取 AI 历史失败: $e');
       return [];
     }
   }
 
-  /// 写入历史文件（tmp + JSON 校验 + rename）
-  Future<bool> _writeHistoryRecords(List<Map<String, dynamic>> records) async {
-    try {
-      final dir = Directory(_manageDir);
-      if (!await dir.exists()) await dir.create(recursive: true);
-
-      final file = File(historyPath);
-      final tempFile = File('${file.path}.tmp');
-      final jsonString =
-          const JsonEncoder.withIndent('  ').convert({'records': records});
-      await tempFile.writeAsString(jsonString, flush: true);
-      json.decode(await tempFile.readAsString());
-      await tempFile.rename(file.path);
-      return true;
-    } catch (e) {
-      AppLogger.log('写入 AI 历史失败: $e');
-      return false;
-    }
-  }
 
   /// 串行化历史文件的读改写，避免并发请求互相覆盖
   Future<T> _withHistoryLock<T>(Future<T> Function() action) async {
