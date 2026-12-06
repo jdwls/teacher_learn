@@ -51,12 +51,21 @@ class OperationLineCheckController {
   final TextEditingController scoreController =
       TextEditingController(text: '5');
   final TextEditingController filePathController = TextEditingController();
+  /// 行内起始字符（从 1 开始，留空表示整行检查）
+  final TextEditingController startCharController = TextEditingController();
+  /// 行内结束字符（从 1 开始，闭区间，留空表示整行检查）
+  final TextEditingController endCharController = TextEditingController();
+  /// 挖空占位符（默认按 ①②③… 自动编号，留空即自动）
+  final TextEditingController placeholderController = TextEditingController();
 
   void dispose() {
     lineNumberController.dispose();
     expectedContentController.dispose();
     scoreController.dispose();
     filePathController.dispose();
+    startCharController.dispose();
+    endCharController.dispose();
+    placeholderController.dispose();
   }
 }
 
