@@ -1,5 +1,4 @@
 import 'dart:async';import 'utils/app_logger.dart';
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -7,7 +6,6 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
-import 'utils/app_path.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/questions_page.dart';
 import 'pages/statistics_page.dart';
@@ -22,11 +20,28 @@ import 'providers/statistics_provider.dart';
 import 'providers/student_status_provider.dart';
 import 'services/server_service.dart';
 import 'services/http_server_service.dart';
+import 'services/database/app_database.dart';
+import 'services/database/information_backup.dart';
+import 'services/database/schema.dart';
+import 'services/database/schema_repair.dart';
+import 'services/repositories/config_repository.dart';
+import 'services/repositories/log_repository.dart';
+import 'services/repositories/class_repository.dart';
+import 'utils/class_naming.dart';
+import 'services/database/legacy_json_importer.dart';
 import 'theme/app_theme.dart';
 
 void main() async {
   debugPaintSizeEnabled = false; // 禁用布局边界调试
   WidgetsFlutterBinding.ensureInitialized();
+
+  // 初始化本地数据库（SQLite）并导入旧 JSON 数据
+  // 必须在服务器启动前完成：HttpServerService / ServerService 都依赖数据库
+  // 数据库不可用时仍要走完窗口初始化，否则 window_manager 下窗口不会显示。
+  final databaseReady = await _initDatabase();
+  if (!databaseReady) {
+    AppLogger.log('数据库不可用，跳过服务器启动，进入错误提示页');
+  }
 
   // 【性能优化】两个服务器并行启动（原来串行各等 10 秒，最坏白屏 20 秒）
   Future<bool> startHttp() async {
@@ -61,21 +76,23 @@ void main() async {
     }
   }
 
-  final started = await Future.wait<bool>([startHttp(), startSocket()]);
-  final httpServerStarted = started[0];
-  final socketServerStarted = started[1];
+  if (databaseReady) {
+    final started = await Future.wait<bool>([startHttp(), startSocket()]);
+    final httpServerStarted = started[0];
+    final socketServerStarted = started[1];
 
-  // 如果服务器启动失败，显示警告（但不阻止应用运行）
-  if (!httpServerStarted || !socketServerStarted) {
-    AppLogger.log('警告: 部分服务器启动失败，部分功能可能不可用');
-  }
+    // 如果服务器启动失败，显示警告（但不阻止应用运行）
+    if (!httpServerStarted || !socketServerStarted) {
+      AppLogger.log('警告: 部分服务器启动失败，部分功能可能不可用');
+    }
 
-  // 设置教师端激活标志
-  try {
-    HttpServerService.instance.setTeacherActive(true);
-    ServerService.instance.setTeacherActive();
-  } catch (e) {
-    AppLogger.log('设置教师激活状态失败: $e');
+    // 设置教师端激活标志
+    try {
+      HttpServerService.instance.setTeacherActive(true);
+      ServerService.instance.setTeacherActive();
+    } catch (e) {
+      AppLogger.log('设置教师激活状态失败: $e');
+    }
   }
 
   // 初始化窗口管理器
@@ -100,7 +117,58 @@ void main() async {
     AppLogger.log('窗口管理器初始化失败: $e');
   }
 
-  runApp(const TeacherApp());
+  runApp(databaseReady ? const TeacherApp() : const DatabaseErrorApp());
+}
+
+/// 初始化本地 SQLite 数据库
+///
+/// 返回 false 表示数据库不可用，调用方必须停止后续启动流程
+/// （否则 Repository 全部抛 StateError，表现为数据全空且无提示）。
+Future<bool> _initDatabase() async {
+  try {
+    await AppDatabase.instance.open();
+  } catch (e) {
+    AppLogger.log('数据库初始化失败: $e');
+    return false;
+  }
+
+  // 结构自检：需求「information 初始化时比对数据是否完全一致，不一致就重新初始化」
+  try {
+    final diff = await SchemaRepair.verify(AppDatabase.instance.db);
+    if (diff.needsRepair) {
+      AppLogger.log('数据库结构与定义不一致，开始重建: ${diff.describe()}');
+      final rebuilt = await SchemaRepair.rebuild(AppDatabase.instance.db, diff);
+      AppLogger.log('数据库结构已重建: ${rebuilt.join(', ')}');
+      await LogRepository.instance.append(
+        category: DbSchema.logCategorySchema,
+        message: '启动自检发现结构不一致，已重建',
+        level: 'warn',
+        detail: {'problems': diff.problems, 'rebuilt': rebuilt},
+      );
+    } else {
+      AppLogger.log('数据库结构自检通过（与定义完全一致）');
+    }
+  } catch (e) {
+    AppLogger.log('数据库结构自检失败（继续运行）: $e');
+  }
+
+  try {
+    final imported = await LegacyJsonImporter.runIfNeeded();
+    if (!imported) {
+      AppLogger.log('警告: 旧 JSON 数据导入未完成，部分历史数据可能暂不可见');
+    }
+  } catch (e) {
+    AppLogger.log('旧 JSON 导入失败: $e');
+  }
+
+  // 结构一致后做一次 information 压缩备份（保留最近 3 份）
+  try {
+    await InformationBackup.run();
+  } catch (e) {
+    AppLogger.log('information 备份失败: $e');
+  }
+
+  return true;
 }
 
 class TeacherApp extends StatelessWidget {
@@ -188,26 +256,27 @@ class _MainNavigationPageState extends State<MainNavigationPage>
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedClass = prefs.getString('selected_class_label') ?? '';
-      if (savedClass.isNotEmpty &&
-          Directory('${AppPath.informationDir}/$savedClass').existsSync()) {
-        AppLogger.log('启动恢复上次选择的班级: $savedClass');
-        await _applyClass(savedClass);
-        return;
+      if (savedClass.isNotEmpty) {
+        // 迁移到 SQLite 后班级信息在 classes 表，不能再检查 information/<班级> 目录
+        final classIds = await ClassRepository.instance.allClassIds();
+        if (classIds.contains(savedClass)) {
+          AppLogger.log('启动恢复上次选择的班级: $savedClass');
+          await _applyClass(savedClass);
+          return;
+        }
+        AppLogger.log('上次选择的班级已不存在，忽略: $savedClass');
       }
     } catch (e) {
       AppLogger.log('恢复上次选择的班级失败: $e');
     }
     try {
-      // 读取课表文件
-      final scheduleFile =
-          File('${AppPath.projectRoot}/information/manage/schedule.json');
-      if (!scheduleFile.existsSync()) {
+      // 读取课表配置（SQLite config_kv）
+      final data =
+          await ConfigRepository.instance.read(DbSchema.configSchedule);
+      if (data == null) {
         _setDefaultClass();
         return;
       }
-
-      final content = await scheduleFile.readAsString();
-      final data = json.decode(content) as Map<String, dynamic>;
       final periods = data['periods'] as List<dynamic>?;
       final days = data['days'] as Map<String, dynamic>?;
 
@@ -265,8 +334,26 @@ class _MainNavigationPageState extends State<MainNavigationPage>
   }
 
   /// 设置默认班级
+  ///
+  /// 【v051】不再写死「初一01班」：班级改为年份命名后，旧名字可能已不存在，
+  /// 取数据库里第一个真实班级（按年级/班号排序），一个班级都没有时留空，
+  /// 由首页提示老师先去「学生管理 → 创建班级」。
   Future<void> _setDefaultClass() async {
-    await _applyClass('初一01班');
+    String fallback = '';
+    try {
+      final classIds = await ClassRepository.instance.allClassIds();
+      if (classIds.isNotEmpty) {
+        classIds.sort(ClassNaming.compareClassIds);
+        fallback = classIds.first;
+      }
+    } catch (e) {
+      AppLogger.log('读取班级列表失败，无法设置默认班级: $e');
+    }
+    if (fallback.isEmpty) {
+      AppLogger.log('数据库里还没有班级，等待老师创建');
+      return;
+    }
+    await _applyClass(fallback);
   }
 
   /// 应用班级选择
@@ -437,4 +524,57 @@ class NavigationItem {
   final IconData icon;
 
   NavigationItem(this.label, this.icon);
+}
+
+/// 数据库不可用时的错误页
+///
+/// 典型原因：打包产物缺少 sqlite3.dll、teacher.db 被占用/损坏、无写权限。
+/// 此时不能继续进入主界面，否则会表现为“学生和成绩全部为空”，难以排查。
+class DatabaseErrorApp extends StatelessWidget {
+  const DatabaseErrorApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(32),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.storage_outlined, size: 64, color: Colors.red),
+                const SizedBox(height: 16),
+                const Text(
+                  '本地数据库初始化失败',
+                  style: TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.black87,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '请确认程序目录下存在 sqlite3.dll，且 information 目录可读写。\n'
+                  '排查详情请查看控制台日志（数据库初始化失败）。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 15, color: Colors.black54),
+                ),
+                const SizedBox(height: 24),
+                ElevatedButton(
+                  onPressed: () => exit(0),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primaryColor,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text('退出'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -6,6 +6,7 @@ import '../theme/app_theme.dart';
 import '../services/typing_article_service.dart';
 import '../services/http_server_service.dart';
 import '../widgets/ai_assistant_panel.dart';
+import '../widgets/web_task_config_panel.dart';
 
 /// 学生端控制页面
 class TypingControlPage extends StatefulWidget {
@@ -59,7 +60,7 @@ class _TypingControlPageState extends State<TypingControlPage>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
     _loadArticles();
     _loadSchedule();
     _onlineUpdateEnabled = HttpServerService.instance.onlineUpdateEnabled;
@@ -148,9 +149,14 @@ class _TypingControlPageState extends State<TypingControlPage>
     }
   }
 
-  void _loadArticles() {
-    _chineseArticles = TypingArticleService.getAllArticles('chinese');
-    _englishArticles = TypingArticleService.getAllArticles('english');
+  Future<void> _loadArticles() async {
+    final chinese = await TypingArticleService.getAllArticles('chinese');
+    final english = await TypingArticleService.getAllArticles('english');
+    if (!mounted) return;
+    setState(() {
+      _chineseArticles = chinese;
+      _englishArticles = english;
+    });
     _loadConfigFromServer();
   }
 
@@ -268,6 +274,7 @@ class _TypingControlPageState extends State<TypingControlPage>
               Tab(text: '课表管理'),
               Tab(text: '在线升级'),
               Tab(text: 'AI 助手'),
+              Tab(text: '网页任务'),
             ],
           ),
         ),
@@ -324,6 +331,16 @@ class _TypingControlPageState extends State<TypingControlPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     AiAssistantPanel(),
+                  ],
+                ),
+              ),
+              // Tab 5: 网页任务
+              SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    WebTaskConfigPanel(),
                   ],
                 ),
               ),

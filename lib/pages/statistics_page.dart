@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';import '../utils/app_logger.dart';
 import 'package:provider/provider.dart';
+import '../providers/ai_statistics_provider.dart';
 import '../providers/statistics_provider.dart';
 import '../providers/auth_provider.dart';
 import '../services/question_bank_config_service.dart';
 import '../services/question_bank_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/ai_statistics_tab.dart';
 
 /// 排名表格中的一行数据
 /// 有成绩记录的学生 [summary] 非空；名单中未参加的学生 [summary] 为空
@@ -39,14 +41,31 @@ class _StatisticsPageState extends State<StatisticsPage>
 
   bool _dependenciesSyncScheduled = false;
 
+  /// 当前 Tab 序号（3 = AI 助手，需要隐藏成绩类工具栏）
+  int _tabIndex = 0;
+
+  /// 是否处于「AI 助手」Tab
+  bool get _isAiTab => _tabIndex == 3;
+
+  /// AI 统计（班级 / 日期复用统计页顶部筛选）
+  late final AiStatisticsProvider _aiStatsProvider;
+
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _aiStatsProvider = AiStatisticsProvider();
+    _tabController = TabController(length: 4, vsync: this);
+    _tabController.addListener(_onTabChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _initData();
     });
+  }
+
+  /// Tab 切换：AI 助手 Tab 隐藏题库 / 班级错题等成绩类筛选
+  void _onTabChanged() {
+    if (_tabController.index == _tabIndex) return;
+    setState(() => _tabIndex = _tabController.index);
   }
 
   @override
@@ -92,43 +111,56 @@ class _StatisticsPageState extends State<StatisticsPage>
 
   @override
   void dispose() {
+    _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
+    _aiStatsProvider.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        _buildTopBar(),
-        Container(
-          color: Colors.white,
-          child: TabBar(
-            controller: _tabController,
-            labelColor: AppTheme.primaryBlue,
-            unselectedLabelColor: AppTheme.textSecondary,
-            indicatorColor: AppTheme.primaryBlue,
-            indicatorWeight: 3,
-            labelStyle:
-                const TextStyle(fontWeight: FontWeight.w700, fontSize: 21),
-            tabs: const [
-              Tab(text: '课堂小测'),
-              Tab(text: '中文打字'),
-              Tab(text: '英文打字'),
-            ],
+    return ChangeNotifierProvider<AiStatisticsProvider>.value(
+      value: _aiStatsProvider,
+      child: Column(
+        children: [
+          // 班级 / 日期与其它成绩 Tab 共享；AI Tab 不需要题库筛选
+          _buildTopBar(),
+          Container(
+            color: Colors.white,
+            child: TabBar(
+              controller: _tabController,
+              labelColor: AppTheme.primaryBlue,
+              unselectedLabelColor: AppTheme.textSecondary,
+              indicatorColor: AppTheme.primaryBlue,
+              indicatorWeight: 3,
+              labelStyle:
+                  const TextStyle(fontWeight: FontWeight.w700, fontSize: 21),
+              tabs: const [
+                Tab(text: '课堂小测'),
+                Tab(text: '中英文打字'),
+                Tab(text: '网页成绩'),
+                Tab(text: 'AI 助手'),
+              ],
+            ),
           ),
-        ),
-        Expanded(
-          child: TabBarView(
-            controller: _tabController,
-            children: [
-              _buildTab('exam'),
-              _buildTab('chinese'),
-              _buildTab('english'),
-            ],
+          Expanded(
+            child: TabBarView(
+              controller: _tabController,
+              children: [
+                _buildTab('exam'),
+                _buildTab('typing'),
+                _buildTab('web'),
+                Consumer<StatisticsProvider>(
+                  builder: (context, provider, _) => AiStatisticsTab(
+                    classId: provider.selectedClass,
+                    dateRange: provider.selectedDateRange,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -139,28 +171,33 @@ class _StatisticsPageState extends State<StatisticsPage>
       child: Row(
         children: [
           _buildClassSelector(),
-          const SizedBox(width: 12),
-          _buildBankSelector(),
+          if (!_isAiTab) ...[
+            const SizedBox(width: 12),
+            _buildBankSelector(),
+          ],
           const SizedBox(width: 12),
           _buildDateSelector(),
           const Spacer(),
-          // 班级错题按钮
-          ElevatedButton.icon(
-            onPressed: _showClassWrongQuestionsDialog,
-            icon: const Icon(Icons.error_outline, size: 18),
-            label: const Text('班级错题',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.dangerRed,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8)),
+          // 班级错题与成绩相关，AI Tab 隐藏
+          if (!_isAiTab) ...[
+            ElevatedButton.icon(
+              onPressed: _showClassWrongQuestionsDialog,
+              icon: const Icon(Icons.error_outline, size: 18),
+              label: const Text('班级错题',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.dangerRed,
+                foregroundColor: Colors.white,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8)),
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
+            const SizedBox(width: 8),
+          ],
           ElevatedButton.icon(
-            onPressed: _refreshData,
+            onPressed: _refreshCurrentTab,
             icon: const Icon(Icons.refresh, size: 18),
             label: const Text('刷新',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
@@ -540,6 +577,19 @@ class _StatisticsPageState extends State<StatisticsPage>
     );
   }
 
+  /// 刷新当前 Tab：AI Tab 刷新 AI 统计，其它 Tab 刷新成绩统计
+  void _refreshCurrentTab() {
+    if (_isAiTab) {
+      final provider = context.read<StatisticsProvider>();
+      _aiStatsProvider.load(
+        classId: provider.selectedClass,
+        dateRange: provider.selectedDateRange,
+      );
+      return;
+    }
+    _refreshData();
+  }
+
   void _refreshData() {
     final p = context.read<StatisticsProvider>();
     if (p.selectedClass != null) {
@@ -560,22 +610,31 @@ class _StatisticsPageState extends State<StatisticsPage>
           return _buildEmptyWidget('请先选择一个班级');
         }
 
-        final overview = type == 'exam'
-            ? provider.examOverview
-            : type == 'chinese'
-                ? provider.chineseTypingOverview
-                : provider.englishTypingOverview;
-        final rankings = type == 'exam'
-            ? provider.examRankings
-            : type == 'chinese'
-                ? provider.chineseTypingRankings
-                : provider.englishTypingRankings;
+        final StatsOverview overview;
+        final List<StudentSummary> rankings;
+        final List<int> scores;
+        final String tabName;
+        if (type == 'exam') {
+          overview = provider.examOverview;
+          rankings = provider.examRankings;
+          scores = provider.examScores;
+          tabName = '课堂小测';
+        } else if (type == 'typing') {
+          overview = provider.typingOverview;
+          rankings = provider.typingRankings;
+          scores = provider.typingScores;
+          tabName = '中英文打字';
+        } else {
+          overview = provider.webTaskOverview;
+          rankings = provider.webTaskRankings;
+          scores = provider.webTaskScores;
+          tabName = '网页任务';
+        }
 
         if (overview.participantCount == 0 &&
             rankings.isEmpty &&
             provider.classStudents.isEmpty) {
-          return _buildEmptyWidget(
-              '暂无${type == 'exam' ? '课堂小测' : type == 'chinese' ? '中文打字' : '英文打字'}数据');
+          return _buildEmptyWidget('暂无$tabName数据');
         }
 
         return SingleChildScrollView(
@@ -585,7 +644,7 @@ class _StatisticsPageState extends State<StatisticsPage>
             children: [
               _buildOverviewCards(overview),
               const SizedBox(height: 20),
-              _buildBarChart(overview),
+              _buildBarChart(scores),
               const SizedBox(height: 20),
               _buildRankingTable(rankings, type, provider),
             ],
@@ -663,9 +722,7 @@ class _StatisticsPageState extends State<StatisticsPage>
 
   // ============ 柱状统计图（10分一段）============
 
-  Widget _buildBarChart(StatsOverview overview) {
-    final provider = context.read<StatisticsProvider>();
-    final scores = provider.examScores;
+  Widget _buildBarChart(List<int> scores) {
     if (scores.isEmpty) return const SizedBox.shrink();
     final segments = _calculateBarDistribution(scores);
     if (segments.isEmpty) return const SizedBox.shrink();
@@ -829,6 +886,53 @@ class _StatisticsPageState extends State<StatisticsPage>
         return a.hasRecord ? -1 : 1;
       }
       int cmp;
+      // 打字 Tab 的列编号与其它 Tab 不同：打字没有合计得分列，
+      // 2 直接是中文得分，5~7 是英文三列。
+      if (type == 'typing') {
+        switch (_sortColumnIndex) {
+          case 2: // 中文打字：得分
+            cmp = (provider.getStudentTypingMaxScore(a.studentId, 'chinese') ??
+                    -1)
+                .compareTo(
+                    provider.getStudentTypingMaxScore(b.studentId, 'chinese') ??
+                        -1);
+            break;
+          case 3: // 中文打字：速度
+            cmp = (_typingSpeedOf(provider, a.studentId, 'chinese') ?? -1)
+                .compareTo(
+                    _typingSpeedOf(provider, b.studentId, 'chinese') ?? -1);
+            break;
+          case 4: // 中文打字：准确率
+            cmp = (_typingAccuracyOf(provider, a.studentId, 'chinese') ?? -1)
+                .compareTo(
+                    _typingAccuracyOf(provider, b.studentId, 'chinese') ?? -1);
+            break;
+          case 5: // 英文打字：得分
+            cmp = (provider.getStudentTypingMaxScore(a.studentId, 'english') ??
+                    -1)
+                .compareTo(
+                    provider.getStudentTypingMaxScore(b.studentId, 'english') ??
+                        -1);
+            break;
+          case 6: // 英文打字：速度
+            cmp = (_typingSpeedOf(provider, a.studentId, 'english') ?? -1)
+                .compareTo(
+                    _typingSpeedOf(provider, b.studentId, 'english') ?? -1);
+            break;
+          case 7: // 英文打字：准确率
+            cmp = (_typingAccuracyOf(provider, a.studentId, 'english') ?? -1)
+                .compareTo(
+                    _typingAccuracyOf(provider, b.studentId, 'english') ?? -1);
+            break;
+          case 1: // 姓名
+            cmp = a.studentName.compareTo(b.studentName);
+            break;
+          default: // 0：按合计得分
+            cmp =
+                (a.summary?.avgScore ?? 0).compareTo(b.summary?.avgScore ?? 0);
+        }
+        return _sortAscending ? cmp : -cmp;
+      }
       switch (_sortColumnIndex) {
         case 0: // 序号（按原始顺序即得分排名）
           cmp = (a.summary?.avgScore ?? 0).compareTo(b.summary?.avgScore ?? 0);
@@ -836,7 +940,7 @@ class _StatisticsPageState extends State<StatisticsPage>
         case 1: // 姓名
           cmp = a.studentName.compareTo(b.studentName);
           break;
-        case 2: // 得分
+        case 2: // 得分（课堂小测 / 网页成绩）
           cmp = (a.summary?.avgScore ?? 0).compareTo(b.summary?.avgScore ?? 0);
           break;
         default:
@@ -868,16 +972,18 @@ class _StatisticsPageState extends State<StatisticsPage>
                   top: BorderSide(color: Color(0xFFE2E8F0)),
                   bottom: BorderSide(color: Color(0xFFE2E8F0))),
             ),
-            child: Row(children: [
-              _buildSortableHeader('序号', 50, 0),
-              _buildSortableHeader('姓名', 100, 1),
-              _buildSortableHeader('得分', 80, 2),
-              if (type != 'exam') ...[
-                _buildTableHeader('速度', 80),
-                _buildTableHeader('准确率', 60),
-              ],
-              if (type == 'exam') _buildTableHeader('题目详情', null),
-            ]),
+            child: type == 'typing'
+                ? _buildTypingTableHeader()
+                : Row(children: [
+                    _buildSortableHeader('序号', 50, 0),
+                    _buildSortableHeader('姓名', 100, 1),
+                    _buildSortableHeader('得分', 80, 2),
+                    if (type == 'web') ...[
+                      _buildTableHeader('任务数', 80),
+                      _buildTableHeader('最近提交', 130),
+                    ],
+                    if (type == 'exam') _buildTableHeader('题目详情', null),
+                  ]),
           ),
           ...List.generate(sorted.length,
               (i) => _buildTableRow(sorted[i], i + 1, type, provider)),
@@ -886,6 +992,80 @@ class _StatisticsPageState extends State<StatisticsPage>
       ),
     );
   }
+
+  /// 打字 Tab 的两行分组表头
+  ///
+  /// 列顺序：序号 / 姓名 / 中文打字(得分 速度 准确率) / 英文打字(得分 速度 准确率)。
+  /// 打字 Tab 不再有合计的「得分」列 —— 中英文各自有独立的得分列。
+  /// 第一行是分组标题，第二行是可点击排序的列名；
+  /// 列宽必须与 [_buildTableRow] 中的单元格严格一致，否则表头会错位。
+  /// 排序编号：2=中文得分、3=中文速度、4=中文准确率、
+  /// 5=英文得分、6=英文速度、7=英文准确率。
+  Widget _buildTypingTableHeader() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(children: [
+          const SizedBox(width: _colIndex),
+          const SizedBox(width: _colName),
+          _buildGroupHeader('中文打字', _typingGroupWidth),
+          _buildGroupHeader('英文打字', _typingGroupWidth),
+          const Spacer(),
+        ]),
+        const SizedBox(height: 6),
+        Row(children: [
+          _buildSortableHeader('序号', _colIndex, 0),
+          _buildSortableHeader('姓名', _colName, 1),
+          _buildSortableHeader('得分', _colTypingScore, 2),
+          _buildSortableHeader('速度', _colTypingSpeed, 3),
+          _buildSortableHeader('准确率', _colTypingAcc, 4),
+          _buildSortableHeader('得分', _colTypingScore, 5),
+          _buildSortableHeader('速度', _colTypingSpeed, 6),
+          _buildSortableHeader('准确率', _colTypingAcc, 7),
+          const Spacer(),
+        ]),
+      ],
+    );
+  }
+
+  Widget _buildGroupHeader(String text, double width) {
+    return SizedBox(
+      width: width,
+      child: Center(
+        child: Text(
+          text,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: AppTheme.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ============ 打字 Tab 表格列宽 ============
+  /// 序号列宽
+  static const double _colIndex = 50;
+
+  /// 姓名列宽
+  static const double _colName = 100;
+
+  /// 合计得分列宽（课堂小测 / 网页成绩 / 打字合计共用）
+  static const double _colScore = 80;
+
+  /// 中文 / 英文打字分组内：得分列宽
+  static const double _colTypingScore = 70;
+
+  /// 中文 / 英文打字分组内：速度列宽
+  static const double _colTypingSpeed = 90;
+
+  /// 中文 / 英文打字分组内：准确率列宽
+  static const double _colTypingAcc = 70;
+
+  /// 单个打字分组的总宽度（得分 + 速度 + 准确率）
+  static const double _typingGroupWidth =
+      _colTypingScore + _colTypingSpeed + _colTypingAcc;
 
   Widget _buildSortableHeader(String text, double width, int columnIndex) {
     final isActive = _sortColumnIndex == columnIndex;
@@ -950,6 +1130,8 @@ class _StatisticsPageState extends State<StatisticsPage>
         if (type == 'exam') {
           _showStudentWrongQuestionsDialog(
               row.studentId, row.studentName, provider);
+        } else if (type == 'web') {
+          _showWebTaskDetailDialog(row.studentId, row.studentName, provider);
         } else {
           _showTypingDetailDialog(
               row.studentId, row.studentName, type, provider);
@@ -962,7 +1144,7 @@ class _StatisticsPageState extends State<StatisticsPage>
         ),
         child: Row(children: [
           SizedBox(
-            width: 50,
+            width: _colIndex,
             child: Text(student == null ? '-' : '$rank',
                 style: const TextStyle(
                     fontSize: 18,
@@ -970,57 +1152,112 @@ class _StatisticsPageState extends State<StatisticsPage>
                     color: AppTheme.textSecondary)),
           ),
           SizedBox(
-            width: 100,
+            width: _colName,
             child: Text(row.studentName,
                 style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                     color: AppTheme.textPrimary)),
           ),
-          SizedBox(
-            width: 80,
-            child: student == null
-                ? const Text('未参与',
-                    style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.textSecondary))
-                : Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: _getScoreColor(student.avgScore).withAlpha(20),
-                      borderRadius: BorderRadius.circular(12),
+          // 合计「得分」列只在课堂小测 / 网页成绩下出现；
+          // 打字 Tab 直接由中文 / 英文两组各自的得分列表达，不再重复一列合计。
+          if (type != 'typing')
+            SizedBox(
+              width: _colScore,
+              child: student == null
+                  ? const Text('未参与',
+                      style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textSecondary))
+                  : Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: _getScoreColor(student.avgScore).withAlpha(20),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(student.avgScore.toStringAsFixed(1),
+                          style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              color: _getScoreColor(student.avgScore))),
                     ),
-                    child: Text(student.avgScore.toStringAsFixed(1),
-                        style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w700,
-                            color: _getScoreColor(student.avgScore))),
-                  ),
-          ),
-          if (type != 'exam') ...[
+            ),
+          if (type == 'typing') ...[
+            // 中文打字：得分 / 速度 / 准确率
+            SizedBox(
+              width: _colTypingScore,
+              child: _buildTypingScoreCell(
+                provider.getStudentTypingMaxScore(row.studentId, 'chinese'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'chinese', provider),
+              ),
+            ),
+            SizedBox(
+              width: _colTypingSpeed,
+              child: _buildTypingSpeedCell(
+                _typingSpeedOf(provider, row.studentId, 'chinese'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'chinese', provider),
+              ),
+            ),
+            SizedBox(
+              width: _colTypingAcc,
+              child: _buildTypingAccuracyCell(
+                _typingAccuracyOf(provider, row.studentId, 'chinese'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'chinese', provider),
+              ),
+            ),
+            // 英文打字：得分 / 速度 / 准确率
+            SizedBox(
+              width: _colTypingScore,
+              child: _buildTypingScoreCell(
+                provider.getStudentTypingMaxScore(row.studentId, 'english'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'english', provider),
+              ),
+            ),
+            SizedBox(
+              width: _colTypingSpeed,
+              child: _buildTypingSpeedCell(
+                _typingSpeedOf(provider, row.studentId, 'english'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'english', provider),
+              ),
+            ),
+            SizedBox(
+              width: _colTypingAcc,
+              child: _buildTypingAccuracyCell(
+                _typingAccuracyOf(provider, row.studentId, 'english'),
+                onTap: () => _showTypingDetailDialog(
+                    row.studentId, row.studentName, 'english', provider),
+              ),
+            ),
+          ],
+          if (type == 'web') ...[
             SizedBox(
               width: 80,
               child: Text(
                   student == null
                       ? '—'
-                      : '${provider.getStudentTypingAvgSpeed(row.studentId, type)}字/分',
+                      : '${provider.getStudentWebTaskRecords(row.studentId).length}',
                   style: const TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w600,
                       color: AppTheme.textPrimary)),
             ),
             SizedBox(
-              width: 60,
+              width: 130,
               child: Text(
                   student == null
                       ? '—'
-                      : '${provider.getStudentTypingAvgAccuracy(row.studentId, type)}%',
+                      : _latestWebTaskTime(provider, row.studentId),
                   style: const TextStyle(
-                      fontSize: 18,
+                      fontSize: 16,
                       fontWeight: FontWeight.w600,
-                      color: AppTheme.textPrimary)),
+                      color: AppTheme.textSecondary)),
             ),
           ],
           if (type == 'exam')
@@ -1036,6 +1273,94 @@ class _StatisticsPageState extends State<StatisticsPage>
         ]),
       ),
     );
+  }
+
+  /// 某学生某类打字的平均速度；没有该类记录时返回 null（表格显示「—」）
+  ///
+  /// 必须用记录数判定而不是看速度是否为 0：没有记录时
+  /// [StatisticsProvider.getStudentTypingAvgSpeed] 也会返回 0，
+  /// 直接显示会变成「0字/分」，与「未参与」语义冲突。
+  int? _typingSpeedOf(
+      StatisticsProvider provider, String studentId, String type) {
+    if (provider.getStudentTypingCount(studentId, type) == 0) return null;
+    return provider.getStudentTypingAvgSpeed(studentId, type);
+  }
+
+  /// 某学生某类打字的平均准确率；没有该类记录时返回 null（表格显示「—」）
+  int? _typingAccuracyOf(
+      StatisticsProvider provider, String studentId, String type) {
+    if (provider.getStudentTypingCount(studentId, type) == 0) return null;
+    return provider.getStudentTypingAvgAccuracy(studentId, type);
+  }
+
+  /// 打字 Tab 的速度单元格
+  ///
+  /// [speed] 为该学生在该类打字下的平均速度；没有记录时传 `null`。
+  Widget _buildTypingSpeedCell(int? speed, {VoidCallback? onTap}) {
+    return _buildTypingMetricCell(
+      speed == null ? '—' : '$speed字/分',
+      onTap: onTap,
+    );
+  }
+
+  /// 打字 Tab 的准确率单元格
+  ///
+  /// [accuracy] 为该学生在该类打字下的平均准确率；没有记录时传 `null`。
+  Widget _buildTypingAccuracyCell(int? accuracy, {VoidCallback? onTap}) {
+    return _buildTypingMetricCell(
+      accuracy == null ? '—' : '$accuracy%',
+      onTap: onTap,
+    );
+  }
+
+  /// 速度 / 准确率的通用单元格（文本 + 可点击打开详情）
+  Widget _buildTypingMetricCell(String text, {VoidCallback? onTap}) {
+    final widget = Text(text,
+        style: const TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: AppTheme.textPrimary));
+    if (onTap == null) return widget;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: widget,
+    );
+  }
+
+  /// 打字 Tab 的「中文打字 / 英文打字」单元格
+  ///
+  /// 显示该学生该类打字的最高分；没有记录时显示 `—`。
+  /// 有关联记录时点击可直接打开该类型的打字详情。
+  Widget _buildTypingScoreCell(int? score, {VoidCallback? onTap}) {
+    if (score == null) {
+      return const Text('—',
+          style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w600,
+              color: AppTheme.textSecondary));
+    }
+    final value = score.toDouble();
+    final text = Text(value.toStringAsFixed(1),
+        style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+            color: _getScoreColor(value)));
+    if (onTap == null) return text;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: text,
+    );
+  }
+
+  /// 网页成绩 Tab 的「最近提交」列
+  ///
+  /// 注意这里取的是全部提交（含被判为重复、未计入统计的那些），
+  /// 学生重做并重新提交后该列也应更新。
+  String _latestWebTaskTime(StatisticsProvider provider, String studentId) {
+    final latest = provider.getStudentWebTaskLatestSubmitTime(studentId);
+    return latest.isEmpty ? '—' : _formatTime(latest);
   }
 
   Widget _buildQuestionDetailRow(
@@ -1916,10 +2241,19 @@ class _StatisticsPageState extends State<StatisticsPage>
 
   void _showTypingDetailDialog(String studentId, String studentName,
       String type, StatisticsProvider provider) {
-    final records = provider.getStudentTypingRecords(studentId, type);
-    final typeName = type == 'chinese' ? '中文打字' : '英文打字';
-    final avgSpeed = provider.getStudentTypingAvgSpeed(studentId, type);
-    final avgAccuracy = provider.getStudentTypingAvgAccuracy(studentId, type);
+    // Tab 传进来的是 'typing'（合并 Tab），而记录的 type 字段是 chinese/english。
+    // 'typing' 表示中英文合计，'chinese' / 'english' 表示对应类型。
+    final filterType = type == 'typing' ? 'all' : type;
+    final records = provider.getStudentTypingRecords(studentId, filterType);
+    final typeName = type == 'chinese'
+        ? '中文打字'
+        : type == 'english'
+            ? '英文打字'
+            : '中英文打字';
+    final avgSpeed =
+        provider.getStudentTypingAvgSpeed(studentId, filterType);
+    final avgAccuracy =
+        provider.getStudentTypingAvgAccuracy(studentId, filterType);
 
     showDialog(
       context: context,
@@ -1990,6 +2324,14 @@ class _StatisticsPageState extends State<StatisticsPage>
                               bottom: BorderSide(color: Color(0xFFE2E8F0))),
                         ),
                         child: Row(children: [
+                          if (filterType == 'all')
+                            SizedBox(
+                                width: 60,
+                                child: Text('类型',
+                                    style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.textSecondary))),
                           SizedBox(
                               width: 55,
                               child: Text('得分',
@@ -2068,6 +2410,19 @@ class _StatisticsPageState extends State<StatisticsPage>
                                         BorderSide(color: Color(0xFFF1F5F9))),
                               ),
                               child: Row(children: [
+                                if (filterType == 'all')
+                                  SizedBox(
+                                    width: 60,
+                                    child: Text(
+                                      r['type']?.toString() == 'english'
+                                          ? '英文'
+                                          : '中文',
+                                      style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppTheme.textSecondary),
+                                    ),
+                                  ),
                                 SizedBox(
                                     width: 55,
                                     child: Text('$score',
@@ -2129,6 +2484,231 @@ class _StatisticsPageState extends State<StatisticsPage>
         ),
       ),
     );
+  }
+
+  /// 网页任务成绩详情弹窗
+  void _showWebTaskDetailDialog(
+      String studentId, String studentName, StatisticsProvider provider) {
+    final records = provider.getStudentWebTaskRecords(studentId);
+    // 平均得分率：按每条记录的 score / max_score 求平均（max_score 为 0 时跳过）
+    double rateSum = 0;
+    int rateCount = 0;
+    for (final r in records) {
+      final score = (r['score'] as num?)?.toDouble() ?? 0;
+      final maxScore = (r['max_score'] as num?)?.toDouble() ?? 0;
+      if (maxScore <= 0) continue;
+      rateSum += score / maxScore * 100;
+      rateCount++;
+    }
+    final avgRate = rateCount > 0 ? (rateSum / rateCount) : 0.0;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Container(
+          width: 720,
+          constraints: const BoxConstraints(maxHeight: 600),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.language,
+                      color: AppTheme.primaryBlue, size: 24),
+                  const SizedBox(width: 8),
+                  Text('$studentName 的网页任务详情',
+                      style: const TextStyle(
+                          fontSize: 21,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary)),
+                  const Spacer(),
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 22),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(children: [
+                  Flexible(
+                      child: _buildInfoChip(
+                          '任务次数', '${records.length} 次')),
+                  const SizedBox(width: 16),
+                  Flexible(
+                      child: _buildInfoChip(
+                          '平均得分率', '${avgRate.toStringAsFixed(1)}%')),
+                ]),
+              ),
+              const SizedBox(height: 16),
+              if (records.isEmpty)
+                const Expanded(
+                  child: Center(
+                    child: Text('暂无网页任务记录',
+                        style: TextStyle(
+                            color: AppTheme.textSecondary,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                )
+              else
+                Expanded(
+                  child: Column(
+                    children: [
+                      // 表头
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFF8FAFC),
+                          border: Border(
+                              bottom: BorderSide(color: Color(0xFFE2E8F0))),
+                        ),
+                        child: const Row(children: [
+                          SizedBox(
+                              width: 150,
+                              child: Text('任务名称',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                          SizedBox(
+                              width: 90,
+                              child: Text('得分',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                          SizedBox(
+                              width: 80,
+                              child: Text('满分',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                          SizedBox(
+                              width: 70,
+                              child: Text('积分',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                          SizedBox(
+                              width: 75,
+                              child: Text('用时',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                          Expanded(
+                              child: Text('提交时间',
+                                  style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.textSecondary))),
+                        ]),
+                      ),
+                      // 数据行
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: records.length,
+                          itemBuilder: (ctx, i) {
+                            final r = records[i];
+                            final taskName =
+                                r['task_name']?.toString() ?? '';
+                            final score =
+                                (r['score'] as num?)?.toDouble() ?? 0;
+                            final maxScore =
+                                (r['max_score'] as num?)?.toDouble() ?? 0;
+                            final points =
+                                (r['points'] as num?)?.toInt() ?? 0;
+                            final duration =
+                                (r['duration_seconds'] as num?)?.toInt() ?? 0;
+                            final submitTime =
+                                r['submit_time']?.toString() ?? '';
+
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 8),
+                              decoration: const BoxDecoration(
+                                border: Border(
+                                    bottom:
+                                        BorderSide(color: Color(0xFFF1F5F9))),
+                              ),
+                              child: Row(children: [
+                                SizedBox(
+                                    width: 150,
+                                    child: Text(
+                                        taskName.isEmpty ? '(未命名任务)' : taskName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600))),
+                                SizedBox(
+                                    width: 90,
+                                    child: Text(_formatScore(score),
+                                        style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700,
+                                            color: _getScoreColor(score)))),
+                                SizedBox(
+                                    width: 80,
+                                    child: Text(_formatScore(maxScore),
+                                        style: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppTheme.textSecondary))),
+                                SizedBox(
+                                    width: 70,
+                                    child: Text('$points',
+                                        style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600,
+                                            color: points > 0
+                                                ? AppTheme.successGreen
+                                                : AppTheme.textSecondary))),
+                                SizedBox(
+                                    width: 75,
+                                    child: Text(
+                                        duration > 0 ? '${duration}s' : '—',
+                                        style: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600))),
+                                Expanded(
+                                    child: Text(_formatTime(submitTime),
+                                        style: const TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppTheme.textSecondary))),
+                              ]),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 分数格式化：整数不带小数点，小数保留 1 位
+  String _formatScore(double value) {
+    return value == value.roundToDouble()
+        ? value.toInt().toString()
+        : value.toStringAsFixed(1);
   }
 
   // ============ 辅助方法 ============

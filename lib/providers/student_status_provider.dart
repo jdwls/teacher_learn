@@ -1,7 +1,6 @@
 import 'dart:async';import '../utils/app_logger.dart';
-import 'dart:convert';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
+import '../services/repositories/class_repository.dart';
 import '../services/server_service.dart';
 import '../config/app_config.dart';
 
@@ -179,39 +178,35 @@ class StudentStatusProvider extends ChangeNotifier {
     _refreshTimer = null;
   }
 
-  // 加载学生状态
-  Future<void> _loadStudents(String filePath) async {
+  // 从数据库加载学生状态（班级名单 + 心跳判定）
+  Future<void> _loadStudents(String classId) async {
     try {
-      final file = File(filePath);
-      if (await file.exists()) {
-        final jsonString = await file.readAsString();
-        final data = json.decode(jsonString);
-        final List<dynamic> studentsList = data['students'] ?? [];
+      final studentsList =
+          await ClassRepository.instance.studentsOf(classId);
 
-        final newStudents = studentsList.map((studentData) {
-          final student = StudentStatusInfo.fromJson(studentData);
+      final newStudents = studentsList.map((studentData) {
+        final student = StudentStatusInfo.fromJson(studentData);
 
-          // 检查心跳时间，如果超过阈值设为离线（与 StudentStatusInfo.heartbeatTimeoutSeconds 保持一致）
-          if (DateTime.now().difference(student.lastHeartbeat).inSeconds >
-              StudentStatusInfo.heartbeatTimeoutSeconds) {
-            student.status = StudentStatus.offline;
-          }
+        // 检查心跳时间，如果超过阈值设为离线（与 StudentStatusInfo.heartbeatTimeoutSeconds 保持一致）
+        if (DateTime.now().difference(student.lastHeartbeat).inSeconds >
+            StudentStatusInfo.heartbeatTimeoutSeconds) {
+          student.status = StudentStatus.offline;
+        }
 
-          return student;
-        }).toList();
+        return student;
+      }).toList();
 
-        _rosterCache = List.of(newStudents);
-        _students = newStudents;
-        _studentsView = null; // 数据变化，重建只读视图
-        notifyListeners();
-      }
+      _rosterCache = List.of(newStudents);
+      _students = newStudents;
+      _studentsView = null; // 数据变化，重建只读视图
+      notifyListeners();
     } catch (e) {
       // 忽略错误
     }
   }
 
   // 手动刷新（带防抖）
-  Future<void> refresh(String filePath) async {
+  Future<void> refresh(String classId) async {
     // 如果正在刷新，忽略此次请求
     if (_isRefreshing) return;
 
@@ -222,7 +217,7 @@ class StudentStatusProvider extends ChangeNotifier {
     _isLoading = true;
     notifyListeners();
 
-    await _loadStudents(filePath);
+    await _loadStudents(classId);
 
     _isLoading = false;
     notifyListeners();

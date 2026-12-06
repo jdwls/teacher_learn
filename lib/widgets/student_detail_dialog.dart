@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../theme/app_theme.dart';
+import 'markdown_message.dart';
 
 /// 学生详情弹窗：打字成绩 / 小测成绩 / AI 对话
 ///
@@ -610,11 +611,19 @@ class _StudentDetailDialogState extends State<StudentDetailDialog> {
             ],
           ),
           const SizedBox(height: 5),
-          SelectableText(
-            content,
-            style: const TextStyle(
-                fontSize: 12.5, height: 1.5, color: AppTheme.textPrimary),
-          ),
+          // AI 回答按 Markdown 渲染；学生提问保持纯文本，避免符号被吞掉
+          if (isUser)
+            SelectableText(
+              content,
+              style: const TextStyle(
+                  fontSize: 12.5, height: 1.5, color: AppTheme.textPrimary),
+            )
+          else
+            MarkdownMessage(
+              data: content,
+              textStyle: const TextStyle(
+                  fontSize: 12.5, height: 1.5, color: AppTheme.textPrimary),
+            ),
         ],
       ),
     );

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 import '../utils/app_path.dart';
+import '../utils/class_naming.dart';
+import '../services/repositories/class_repository.dart';
 import '../services/question_bank_config_service.dart';
 import '../providers/auth_provider.dart';
 import '../providers/user_provider.dart';
@@ -21,8 +23,8 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  String _selectedGrade = '初一';
-  String _selectedClass = '01班';
+  /// 当前选中的班级（完整标签，如「2026级01班」）
+  String _selectedClass = '';
   List<String> _questionBanks = [];
   String? _selectedBank;
   int _classTotalCount = 0; // 班级总人数
@@ -34,46 +36,66 @@ class _DashboardPageState extends State<DashboardPage> {
   /// 题库下拉的特殊项：此时无法进入课堂小测
   static const String _noExamOption = '__NO_EXAM__';
 
-  final List<String> _grades = ['初一', '初二', '初三'];
-  final List<String> _classes =
-      List.generate(20, (i) => '${(i + 1).toString().padLeft(2, '0')}班');
+  /// 班级下拉的候选值：**只显示数据库里已经存在的班级**（v051）。
+  ///
+  /// 以前这里是 60 个硬编码的「初一/初二/初三 × 20 班」，会出现在教师端
+  /// 选得到却根本没有学生、也从未创建过的班级。现在改为从 classes 表读取，
+  /// 新增班级请到「学生管理 → 创建班级」。
+  List<String> _classOptions = const [];
 
   @override
   void initState() {
     super.initState();
     _loadQuestionBanks();
     _loadExamControlState();
-    // 从 AuthProvider 恢复之前选择的班级
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _restoreClassSelection();
-    });
+    // 【v051】班级列表来自数据库，加载完成后再恢复上次选择
+    _loadClassOptions();
   }
 
-  /// 从 AuthProvider 恢复班级选择（仅恢复UI状态，不自动设置服务器活跃班级）
+  /// 读取数据库中已存在的班级，恢复上次选择（仅恢复UI状态，不自动设置服务器活跃班级）
+  Future<void> _loadClassOptions() async {
+    List<String> classes = const [];
+    try {
+      classes = await ClassRepository.instance.allClassIds();
+    } catch (e) {
+      debugPrint('读取班级列表失败: $e');
+    }
+    final sorted = List<String>.from(classes)
+      ..sort(ClassNaming.compareClassIds);
+    if (!mounted) return;
+    setState(() => _classOptions = sorted);
+    _restoreClassSelection();
+  }
+
+  /// 从 AuthProvider 恢复班级选择；保存的班级已不存在时退回到第一个班级
   void _restoreClassSelection() {
     if (!mounted) return;
     final authProvider = context.read<AuthProvider>();
     final savedClass = authProvider.selectedClassLabel;
-    if (savedClass != null && savedClass.isNotEmpty) {
-      // 解析 "初一01班" 为 grade="初一", class="01班"
-      final gradeMatch = RegExp(r'^(初[一二三])').firstMatch(savedClass);
-      if (gradeMatch != null) {
-        final grade = gradeMatch.group(1)!;
-        final classPart = savedClass.substring(grade.length);
-        if (_grades.contains(grade) && _classes.contains(classPart)) {
-          setState(() {
-            _selectedGrade = grade;
-            _selectedClass = classPart;
-          });
-          // 加载班级总人数
-          _loadClassTotalCount(savedClass);
-        }
-      }
-    } else {
-      // 如果没有保存的班级，加载默认班级的总人数
-      _loadClassTotalCount('$_selectedGrade$_selectedClass');
+    final fallback =
+        _classOptions.isEmpty ? '' : _classOptions.first;
+    final restored =
+        (savedClass != null && _classOptions.contains(savedClass))
+            ? savedClass
+            : fallback;
+
+    if (restored != _selectedClass) {
+      setState(() => _selectedClass = restored);
     }
-    // 不再自动设置服务器活跃班级，仅在点击同步按钮时根据是否有在线学生决定
+    if (restored.isEmpty) {
+      setState(() => _classTotalCount = 0);
+      return;
+    }
+    // 保存的班级已被改名（如 初一01班 → 2026级01班）时，同步覆盖旧选择
+    if (savedClass != restored) {
+      authProvider.setSelectedClass(restored);
+    }
+    _loadClassTotalCount(restored);
+
+    // 让首页表格跟着切到恢复出来的班级，避免显示上一个班级的名单
+    final statusProvider = context.read<StudentStatusProvider>();
+    statusProvider.refresh(restored);
+    statusProvider.reloadFromServer();
   }
 
   bool _dataLoaded = false;
@@ -184,7 +206,7 @@ class _DashboardPageState extends State<DashboardPage> {
   int _selectedCountOfCurrentClass() {
     final classStudents = context
         .read<StudentStatusProvider>()
-        .getStudentsByClass('$_selectedGrade$_selectedClass');
+        .getStudentsByClass(_selectedClass);
     final ids = classStudents.map((s) => s.id).toSet();
     return _selectedStudentIds.where(ids.contains).length;
   }
@@ -197,7 +219,7 @@ class _DashboardPageState extends State<DashboardPage> {
       return;
     }
 
-    final classLabel = '$_selectedGrade$_selectedClass';
+    final classLabel = _selectedClass;
     final classStudents = context
         .read<StudentStatusProvider>()
         .getStudentsByClass(classLabel);
@@ -283,49 +305,38 @@ class _DashboardPageState extends State<DashboardPage> {
     if (!mounted) return;
     // 切换班级时清空勾选，避免把上一个班级的选择带到新班级
     setState(() => _selectedStudentIds.clear());
-    final classLabel = '$_selectedGrade$_selectedClass';
+    final classLabel = _selectedClass;
     final authProvider = context.read<AuthProvider>();
     authProvider.setSelectedClass(classLabel);
     // 加载班级总人数
     _loadClassTotalCount(classLabel);
   }
 
-  /// 加载班级总人数
+  /// 加载班级总人数（来自 SQLite）
   void _loadClassTotalCount(String classLabel) async {
+    var count = 0;
     try {
-      final file =
-          File('${AppPath.projectRoot}/information/$classLabel/use_list.json');
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = json.decode(content);
-        final List<dynamic> students = data['students'] ?? [];
-        if (mounted) {
-          setState(() {
-            _classTotalCount = students.length;
-          });
-        }
-      } else {
-        if (mounted) {
-          setState(() {
-            _classTotalCount = 0;
-          });
-        }
-      }
+      final counts = await ClassRepository.instance.studentCounts();
+      count = counts[classLabel] ?? 0;
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _classTotalCount = 0;
-        });
-      }
+      count = 0;
     }
+    if (!mounted) return;
+    setState(() {
+      _classTotalCount = count;
+    });
   }
 
   /// 同步到学生端。配置只影响后续登录和新打开的小测，已有会话保持不变。
   void _syncToStudents() async {
     if (_isSyncing) return;
+    final classLabel = _selectedClass;
+    if (classLabel.isEmpty) {
+      _showSnack('还没有班级，请先到「学生管理 → 创建班级」新建一个',
+          isError: true);
+      return;
+    }
     setState(() => _isSyncing = true);
-
-    final classLabel = '$_selectedGrade$_selectedClass';
 
     try {
       // 先同步班级：即使题库未选/不可用，也要保证学生能按当前班级登录
@@ -407,16 +418,20 @@ class _DashboardPageState extends State<DashboardPage> {
     userProvider.loadUsers();
     examProvider.loadExams();
 
-    // 点击刷新：重新读取当前班级的 use_list.json 学生列表并显示到表格
+    // 班级列表还没加载完（或一个班级都没有）时，跳过班级维度的刷新
+    if (_selectedClass.isEmpty) {
+      setState(() => _classTotalCount = 0);
+      return;
+    }
+
+    // 点击刷新：从数据库重新读取当前班级名单并显示到表格
     final studentStatusProvider = context.read<StudentStatusProvider>();
-    studentStatusProvider.refresh(
-      '${AppPath.projectRoot}/information/$_selectedGrade$_selectedClass/use_list.json',
-    );
+    studentStatusProvider.refresh(_selectedClass);
     // 同时从 ServerService 内存刷新在线状态（会与上面读到的列表合并）
     studentStatusProvider.reloadFromServer();
 
-    // 重新读取班级名册（information/<班级>/use_list.json），更新班级总人数
-    _loadClassTotalCount('$_selectedGrade$_selectedClass');
+    // 重新读取班级名册，更新班级总人数
+    _loadClassTotalCount(_selectedClass);
   }
 
   @override
@@ -457,27 +472,7 @@ class _DashboardPageState extends State<DashboardPage> {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Row(
         children: [
-          // 年级选择
-          _buildLabel('年级'),
-          const SizedBox(width: 4),
-          Flexible(
-            flex: 2,
-            child: _buildSelector(
-              hint: '年级',
-              value: _selectedGrade,
-              items: _grades,
-              onChanged: (value) {
-                if (value != null) {
-                  setState(() {
-                    _selectedGrade = value;
-                  });
-                  _saveClassSelection();
-                }
-              },
-            ),
-          ),
-          const SizedBox(width: 12),
-          // 班级选择
+          // 班级选择（年级已内联在班级名中）
           _buildLabel('班级'),
           const SizedBox(width: 4),
           Flexible(
@@ -485,7 +480,7 @@ class _DashboardPageState extends State<DashboardPage> {
             child: _buildSelector(
               hint: '班级',
               value: _selectedClass,
-              items: _classes,
+              items: _classOptions,
               onChanged: (value) {
                 if (value != null) {
                   setState(() {
@@ -502,7 +497,7 @@ class _DashboardPageState extends State<DashboardPage> {
             flex: 5,
             child: Consumer<StudentStatusProvider>(
               builder: (context, provider, _) {
-                final classLabel = '$_selectedGrade$_selectedClass';
+                final classLabel = _selectedClass;
                 final classStudents = provider.getStudentsByClass(classLabel);
                 final onlineCount = classStudents
                     .where((s) =>
@@ -606,42 +601,18 @@ class _DashboardPageState extends State<DashboardPage> {
         runSpacing: 8,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          // 年级选择
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _buildLabel('年级'),
-              const SizedBox(width: 4),
-              SizedBox(
-                width: 80,
-                child: _buildSelector(
-                  hint: '年级',
-                  value: _selectedGrade,
-                  items: _grades,
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() {
-                        _selectedGrade = value;
-                      });
-                      _saveClassSelection();
-                    }
-                  },
-                ),
-              ),
-            ],
-          ),
-          // 班级选择
+          // 班级选择（年级已内联在班级名中）
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               _buildLabel('班级'),
               const SizedBox(width: 4),
               SizedBox(
-                width: 80,
+                width: 110,
                 child: _buildSelector(
                   hint: '班级',
                   value: _selectedClass,
-                  items: _classes,
+                  items: _classOptions,
                   onChanged: (value) {
                     if (value != null) {
                       setState(() {
@@ -846,8 +817,12 @@ class _DashboardPageState extends State<DashboardPage> {
             setState(() {
               _selectedBank = value;
             });
-            // 持久化题库选择到 JSON 文件
-            QuestionBankConfigService.setSelectedBank(value);
+            // 持久化题库选择到 SQLite（失败时给出提示，避免重启后选择丢失）
+            final saved =
+                await QuestionBankConfigService.setSelectedBank(value);
+            if (!saved && mounted) {
+              _showSnack('题库选择保存失败，重启后可能恢复为上一次选择');
+            }
             // 同步题库到学生端
             _syncBankToStudents(value).then((result) {
               if (mounted) {
@@ -868,7 +843,7 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Widget _buildStudentCards() {
-    final classLabel = '$_selectedGrade$_selectedClass';
+    final classLabel = _selectedClass;
     final selectedCount = _selectedCountOfCurrentClass();
     final canCollect =
         !_isCollecting && !_examEntryDisabled && selectedCount > 0;

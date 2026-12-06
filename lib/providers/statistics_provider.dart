@@ -64,12 +64,44 @@ class StatsOverview {
       );
 }
 
+/// 网页任务成绩按「学生 + 任务名」去重，同一学生同一份任务只保留得分最高的
+/// 那一次提交。
+///
+/// 学生重做同一份任务会产生多条 `web_task_records`，统计与积分都只应计入
+/// 其中分数最高的一次（与课堂小测按 `exam_name` 取最高分一致）。
+/// 注意必须带上 `student_id`：同一份任务会布置给全班，任务名在班里是重复的，
+/// 只按任务名去重会把不同学生的成绩错误地合并成一条。
+/// 任务名为空的历史记录无法判定是否同一份任务，按记录 id 视为独立任务。
+///
+/// 同分时保留先提交的那条（对应 SQL 的 `ORDER BY score DESC, id ASC`）。
+List<Map<String, dynamic>> dedupeWebTaskRecordsByTask(
+    List<Map<String, dynamic>> records) {
+  final best = <String, Map<String, dynamic>>{};
+  for (final record in records) {
+    final taskName = record['task_name']?.toString().trim() ?? '';
+    final studentId = record['student_id']?.toString() ?? '';
+    final key = taskName.isEmpty
+        ? '#row-$studentId-${record['id'] ?? best.length}'
+        : '$studentId\u0000$taskName';
+    final score = (record['score'] as num?)?.toDouble() ?? 0;
+    final existing = best[key];
+    if (existing == null) {
+      best[key] = record;
+      continue;
+    }
+    final existingScore = (existing['score'] as num?)?.toDouble() ?? 0;
+    if (score > existingScore) best[key] = record;
+  }
+  return best.values.toList();
+}
+
 /// 统计数据 Provider
 /// 对接真实 API：/api/score/summary/<class_id>
 class StatisticsProvider extends ChangeNotifier {
   // 原始数据
   List<Map<String, dynamic>> _examRecords = [];
   List<Map<String, dynamic>> _typingRecords = [];
+  List<Map<String, dynamic>> _webTaskRecords = [];
   List<Map<String, dynamic>> _wrongQuestions = [];
 
   /// 当前班级学生名单（仅 id/name），用于在成绩表格中补全未参加的学生
@@ -151,6 +183,8 @@ class StatisticsProvider extends ChangeNotifier {
               (data['exam_records'] ?? []).cast<Map<String, dynamic>>());
           _typingRecords = List<Map<String, dynamic>>.from(
               (data['typing_records'] ?? []).cast<Map<String, dynamic>>());
+          _webTaskRecords = List<Map<String, dynamic>>.from(
+              (data['web_task_records'] ?? []).cast<Map<String, dynamic>>());
           _wrongQuestions = List<Map<String, dynamic>>.from(
               (data['wrong_questions'] ?? []).cast<Map<String, dynamic>>());
         } else {
@@ -211,6 +245,26 @@ class StatisticsProvider extends ChangeNotifier {
   List<Map<String, dynamic>> get _dateFilteredTypingRecords {
     if (_selectedDateRange == null) return _typingRecords;
     return _typingRecords.where(_isInDateRange).toList();
+  }
+
+  // ============ 中英文打字（合并 Tab） ============
+
+  /// 中英文打字概览（中文 + 英文合并统计）
+  StatsOverview get typingOverview {
+    return _calculateOverview(_dateFilteredTypingRecords, 'score');
+  }
+
+  /// 中英文打字排名（中文 + 英文合并统计）
+  List<StudentSummary> get typingRankings {
+    return _calculateRankings(_dateFilteredTypingRecords, 'score');
+  }
+
+  /// 打字分数列表（用于分数段柱状图）
+  List<int> get typingScores {
+    return _dateFilteredTypingRecords
+        .map((r) => (r['score'] as num?)?.toInt() ?? 0)
+        .where((s) => s > 0)
+        .toList();
   }
 
   /// 选择日期范围
@@ -295,10 +349,10 @@ class StatisticsProvider extends ChangeNotifier {
   }
 
   /// 获取学生打字平均速度
+  ///
+  /// [type] 为 `all` 时统计中文+英文全部打字记录。
   int getStudentTypingAvgSpeed(String studentId, String type) {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['student_id'] == studentId && r['type'] == type)
-        .toList();
+    final filtered = _typingRecordsOfStudent(studentId, type);
     if (filtered.isEmpty) return 0;
     int totalSpeed = 0;
     int count = 0;
@@ -314,9 +368,7 @@ class StatisticsProvider extends ChangeNotifier {
 
   /// 获取学生打字平均准确率
   int getStudentTypingAvgAccuracy(String studentId, String type) {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['student_id'] == studentId && r['type'] == type)
-        .toList();
+    final filtered = _typingRecordsOfStudent(studentId, type);
     if (filtered.isEmpty) return 0;
     int totalAccuracy = 0;
     int count = 0;
@@ -333,8 +385,35 @@ class StatisticsProvider extends ChangeNotifier {
   /// 获取学生打字详细记录列表
   List<Map<String, dynamic>> getStudentTypingRecords(
       String studentId, String type) {
+    return _typingRecordsOfStudent(studentId, type);
+  }
+
+  /// 取某学生某类打字的最高分（无记录返回 null，用于表格「中文/英文」列）
+  int? getStudentTypingMaxScore(String studentId, String type) {
+    final records = _typingRecordsOfStudent(studentId, type);
+    if (records.isEmpty) return null;
+    int maxScore = 0;
+    for (final r in records) {
+      final score = (r['score'] as num?)?.toInt() ?? 0;
+      if (score > maxScore) maxScore = score;
+    }
+    return maxScore;
+  }
+
+  /// 取某学生某类打字的提交次数
+  int getStudentTypingCount(String studentId, String type) {
+    return _typingRecordsOfStudent(studentId, type).length;
+  }
+
+  /// 取某学生在日期范围内、指定类型的打字记录
+  ///
+  /// [type] 传 `all` 表示中文+英文全部（合并 Tab 用）。
+  List<Map<String, dynamic>> _typingRecordsOfStudent(
+      String studentId, String type) {
     return _dateFilteredTypingRecords
-        .where((r) => r['student_id'] == studentId && r['type'] == type)
+        .where((r) =>
+            r['student_id'] == studentId &&
+            (type == 'all' || r['type'] == type))
         .toList();
   }
 
@@ -365,40 +444,56 @@ class StatisticsProvider extends ChangeNotifier {
     }
   }
 
-  // ============ 中文打字统计 ============
+  // ============ 网页任务成绩统计 ============
 
-  /// 获取中文打字概览
-  StatsOverview get chineseTypingOverview {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['type'] == 'chinese')
-        .toList();
-    return _calculateOverview(filtered, 'score');
+  /// 日期筛选后的网页任务成绩记录（含同一任务的多次提交）
+  List<Map<String, dynamic>> get _dateFilteredWebTaskRecords {
+    if (_selectedDateRange == null) return _webTaskRecords;
+    return _webTaskRecords.where(_isInDateRange).toList();
   }
 
-  /// 获取中文打字学生排名
-  List<StudentSummary> get chineseTypingRankings {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['type'] == 'chinese')
-        .toList();
-    return _calculateRankings(filtered, 'score');
+  /// 按任务名去重后的网页任务成绩记录（同一任务只保留最高分那次）
+  ///
+  /// 学生可以重做同一份任务并重新提交，但同一份任务的分数只应计入一次；
+  /// 与课堂小测「按考试名取最高分」的口径保持一致。
+  /// 任务名为空的历史记录无法判定是否同一份任务，按记录 id 视为独立任务。
+  List<Map<String, dynamic>> get _dedupedWebTaskRecords =>
+      dedupeWebTaskRecordsByTask(_dateFilteredWebTaskRecords);
+
+  /// 网页任务成绩概览（同一任务只计一次，取最高分）
+  StatsOverview get webTaskOverview {
+    return _calculateOverview(_dedupedWebTaskRecords, 'score');
   }
 
-  // ============ 英文打字统计 ============
-
-  /// 获取英文打字概览
-  StatsOverview get englishTypingOverview {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['type'] == 'english')
-        .toList();
-    return _calculateOverview(filtered, 'score');
+  /// 网页任务成绩排名（同一任务只计最高分，与打字口径一致）
+  List<StudentSummary> get webTaskRankings {
+    return _calculateRankings(_dedupedWebTaskRecords, 'score');
   }
 
-  /// 获取英文打字学生排名
-  List<StudentSummary> get englishTypingRankings {
-    final filtered = _dateFilteredTypingRecords
-        .where((r) => r['type'] == 'english')
+  /// 网页任务成绩分数列表（用于分数段柱状图，同一任务只计一次）
+  List<int> get webTaskScores {
+    return _dedupedWebTaskRecords
+        .map((r) => (r['score'] as num?)?.toInt() ?? 0)
+        .where((s) => s > 0)
         .toList();
-    return _calculateRankings(filtered, 'score');
+  }
+
+  /// 获取学生的网页任务详细记录（同一任务只保留最高分那次）
+  List<Map<String, dynamic>> getStudentWebTaskRecords(String studentId) {
+    return _dedupedWebTaskRecords
+        .where((r) => r['student_id'] == studentId)
+        .toList();
+  }
+
+  /// 获取学生最近一次网页任务提交时间（含被判为重复而未计入统计的提交）
+  String getStudentWebTaskLatestSubmitTime(String studentId) {
+    String latest = '';
+    for (final r in _dateFilteredWebTaskRecords) {
+      if (r['student_id'] != studentId) continue;
+      final t = r['submit_time']?.toString() ?? '';
+      if (t.compareTo(latest) > 0) latest = t;
+    }
+    return latest;
   }
 
   // ============ 通用计算方法 ============
