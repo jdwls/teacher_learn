@@ -1,79 +1,46 @@
-import 'dart:convert';import '../utils/app_logger.dart';
-import 'dart:io';
 import 'dart:math';
-import 'package:path/path.dart' as path;
-import '../utils/app_path.dart';
 
-/// 打字文章服务 - 从JSON文件加载文章
+import '../utils/app_logger.dart';
+import 'database/app_database.dart';
+import 'database/schema.dart';
+
+/// 打字文章服务 - 文章存储于 SQLite typing_articles 表
+///
+/// 原实现读写 information/type_articles/*.json 且全部使用同步 IO，
+/// 现改为数据库查询 + 内存缓存。
 class TypingArticleService {
-  static final String _rootDir = AppPath.projectRoot;
-  static final String _assetsDir =
-      path.join(_rootDir, 'information', 'type_articles');
   static final Random _random = Random();
-
-  // 缓存文章列表
   static List<Map<String, dynamic>>? _chineseArticles;
   static List<Map<String, dynamic>>? _englishArticles;
 
-  /// 加载中文文章列表
-  static List<Map<String, dynamic>> _loadChineseArticles() {
-    if (_chineseArticles != null) return _chineseArticles!;
+  static Future<List<Map<String, dynamic>>> _load(String type) async {
     try {
-      final file = File(path.join(_assetsDir, 'chinese_typing_articles.json'));
-      if (!file.existsSync()) {
-        AppLogger.log('中文打字文章JSON文件不存在: ${file.path}');
-        return [];
-      }
-      final content = file.readAsStringSync();
-      final decoded = json.decode(content);
-      if (decoded is List) {
-        _chineseArticles = decoded.cast<Map<String, dynamic>>();
-      } else if (decoded is Map<String, dynamic>) {
-        _chineseArticles =
-            (decoded['articles'] as List<dynamic>).cast<Map<String, dynamic>>();
-      } else {
-        _chineseArticles = [];
-      }
-      return _chineseArticles!;
+      final rows = await AppDatabase.instance.db.query(
+        DbSchema.typingArticlesTable,
+        where: 'type = ?',
+        whereArgs: [type],
+        orderBy: 'seq ASC',
+      );
+      return rows
+          .map((row) => <String, dynamic>{
+                'title': row['title']?.toString() ?? '',
+                'content': row['content']?.toString() ?? '',
+              })
+          .toList();
     } catch (e) {
-      AppLogger.log('加载中文打字文章失败: $e');
-      return [];
+      AppLogger.log('加载${type == 'chinese' ? '中文' : '英文'}打字文章失败: $e');
+      return <Map<String, dynamic>>[];
     }
   }
 
-  /// 加载英文文章列表
-  static List<Map<String, dynamic>> _loadEnglishArticles() {
-    if (_englishArticles != null) return _englishArticles!;
-    try {
-      final file = File(path.join(_assetsDir, 'english_typing_articles.json'));
-      if (!file.existsSync()) {
-        AppLogger.log('英文打字文章JSON文件不存在: ${file.path}');
-        return [];
-      }
-      final content = file.readAsStringSync();
-      final decoded = json.decode(content);
-      if (decoded is List) {
-        _englishArticles = decoded.cast<Map<String, dynamic>>();
-      } else if (decoded is Map<String, dynamic>) {
-        _englishArticles =
-            (decoded['articles'] as List<dynamic>).cast<Map<String, dynamic>>();
-      } else {
-        _englishArticles = [];
-      }
-      return _englishArticles!;
-    } catch (e) {
-      AppLogger.log('加载英文打字文章失败: $e');
-      return [];
-    }
-  }
-
-  /// 根据类型获取文章列表
-  static List<Map<String, dynamic>> _getArticles(String type) {
+  /// 根据类型获取文章列表（带缓存）
+  static Future<List<Map<String, dynamic>>> _getArticles(String type) async {
     if (type == 'chinese') {
-      return _loadChineseArticles();
-    } else {
-      return _loadEnglishArticles();
+      _chineseArticles ??= await _load(type);
+      return _chineseArticles!;
     }
+    _englishArticles ??= await _load(type);
+    return _englishArticles!;
   }
 
   /// 刷新缓存（当文章库更新后调用）
@@ -84,12 +51,12 @@ class TypingArticleService {
 
   /// 获取文章数量
   static Future<int> getArticleCount(String type) async {
-    return _getArticles(type).length;
+    return (await _getArticles(type)).length;
   }
 
   /// 获取随机一篇文章
   static Future<String?> getRandomArticle(String type) async {
-    final articles = _getArticles(type);
+    final articles = await _getArticles(type);
     if (articles.isEmpty) return null;
     final article = articles[_random.nextInt(articles.length)];
     return article['content'] as String?;
@@ -97,30 +64,44 @@ class TypingArticleService {
 
   /// 获取指定文章
   static Future<String?> getArticle(String type, int index) async {
-    final articles = _getArticles(type);
+    final articles = await _getArticles(type);
     if (index < 0 || index >= articles.length) return null;
     return articles[index]['content'] as String?;
   }
 
-  /// 获取所有文章列表（供API使用）
-  static List<Map<String, dynamic>> getAllArticles(String type) {
-    return _getArticles(type);
-  }
+  /// 获取所有文章列表（供 API 使用）
+  static Future<List<Map<String, dynamic>>> getAllArticles(String type) =>
+      _getArticles(type);
 
-  /// 保存文章列表到JSON文件
+  /// 保存文章列表（整体替换该类型的全部文章）
   static Future<bool> saveArticles(
       String type, List<Map<String, dynamic>> articles) async {
     try {
-      final fileName = type == 'chinese'
-          ? 'chinese_typing_articles.json'
-          : 'english_typing_articles.json';
-      final file = File(path.join(_assetsDir, fileName));
-      final data = {
-        'articles': articles,
-      };
-      await file
-          .writeAsString(const JsonEncoder.withIndent('  ').convert(data));
-      // 刷新缓存
+      final db = AppDatabase.instance.db;
+      await db.transaction((txn) async {
+        await txn.delete(
+          DbSchema.typingArticlesTable,
+          where: 'type = ?',
+          whereArgs: [type],
+        );
+        if (articles.isNotEmpty) {
+          final batch = txn.batch();
+          for (var i = 0; i < articles.length; i++) {
+            final article = articles[i];
+            batch.insert(DbSchema.typingArticlesTable, {
+              'type': type,
+              'seq': i,
+              'title': article['title']?.toString() ??
+                  article['标题']?.toString() ??
+                  '',
+              'content': article['content']?.toString() ??
+                  article['内容']?.toString() ??
+                  '',
+            });
+          }
+          await batch.commit(noResult: true);
+        }
+      });
       refreshCache();
       return true;
     } catch (e) {

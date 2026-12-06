@@ -1,9 +1,8 @@
 import 'dart:async';import '../utils/app_logger.dart';
 import 'dart:convert';
 import 'dart:io';
-import 'package:path/path.dart' as path;
-import '../utils/app_path.dart';
 import '../config/app_config.dart';
+import 'repositories/class_repository.dart';
 
 class ServerService {
   static ServerService? _instance;
@@ -19,9 +18,6 @@ class ServerService {
 
   /// ServerSocket 实例（用于服务器关闭时释放端口）
   ServerSocket? _serverSocket;
-
-  // 学生数据根目录（information/）
-  static String get _informationRoot => AppPath.informationDir;
 
   // 端口号 - Socket 服务器端口
   static const int _socketPort = 20021;
@@ -49,164 +45,31 @@ class ServerService {
   List<StudentConnection> get connectedStudents =>
       List.unmodifiable(_connectedStudentsMap.values);
 
-  // ============ 按班级分文件管理 ============
+  /// 班级与学生数据统一由 SQLite（ClassRepository）提供
+  final ClassRepository _classRepo = ClassRepository.instance;
 
-  /// 获取所有班级列表（扫描information目录下包含use_list.json的子目录）
-  List<String> _getAllClassIds() {
-    final dir = Directory(_informationRoot);
-    if (!dir.existsSync()) return [];
-    final classes = <String>[];
-    for (final entity in dir.listSync()) {
-      if (entity is Directory) {
-        final useListFile = File(path.join(entity.path, 'use_list.json'));
-        if (useListFile.existsSync()) {
-          classes.add(path.basename(entity.path));
-        }
-      }
-    }
-    return classes;
-  }
-
-  /// 获取班级文件路径（新结构：information/初一XX班/use_list.json）
-  String _getClassFilePath(String classId) {
-    return path.join(_informationRoot, classId, 'use_list.json');
-  }
-
-  /// 保存学生到班级文件
-  /// 【修复】写入前先读取现有文件，合并数据后再写入
-  /// 这样 HttpServerService 写入的 last_login 等字段不会被覆盖
-  Future<void> _saveStudentToClassFile(
-      String classId, List<Map<String, dynamic>> students) async {
+  /// 保存在线状态到数据库（只更新 presence 列，不触碰资料列）
+  ///
+  /// `is_online` 不再落库（需求：在线状态只在教师端内存维护），
+  /// 这里只持久化最后心跳时间与设备信息。
+  Future<void> _savePresence() async {
     try {
-      final dir = Directory(path.join(_informationRoot, classId));
-      if (!dir.existsSync()) {
-        dir.createSync(recursive: true);
-      }
-      final file = File(_getClassFilePath(classId));
-
-      // 【修复】读取现有文件，保留已有的字段（如 last_login、points 等）
-      Map<String, dynamic> existingData = {};
-      if (await file.exists()) {
-        try {
-          final existingContent = await file.readAsString();
-          existingData = json.decode(existingContent) as Map<String, dynamic>;
-        } catch (e) {
-          // 文件损坏或格式错误，使用空数据
-          AppLogger.log('读取班级 $classId 现有文件失败，使用新数据: $e');
-        }
-      }
-
-      // 合并学生数据：以 ServerService 内存数据为主（更新心跳、在线状态）
-      // 但保留每个学生在文件中已有的其他字段
-      final existingStudents = (existingData['students'] as List<dynamic>?)
-              ?.cast<Map<String, dynamic>>() ??
-          [];
-
-      // 构建 id -> existingStudent 的 Map 用于快速查找
-      final Map<String, Map<String, dynamic>> existingStudentsMap = {};
-      for (final s in existingStudents) {
-        final id = s['id'] as String?;
-        if (id != null) {
-          existingStudentsMap[id] = s;
-        }
-      }
-
-      // 合并：使用 students 中的基础信息，但从 existingData 补充缺失字段
-      final mergedStudents = <Map<String, dynamic>>[];
-      final processedIds = <String>{};
-      for (final s in students) {
-        final studentId = s['id'] as String?;
-        if (studentId == null) continue;
-        processedIds.add(studentId);
-
-        final existing = existingStudentsMap[studentId];
-        if (existing != null) {
-          // 合并：保留已有字段，仅更新 ServerService 管理的字段
-          final merged = Map<String, dynamic>.from(existing);
-          merged['last_heartbeat'] = s['last_heartbeat'];
-          merged['is_online'] = s['is_online'];
-          merged['computer_name'] =
-              s['computer_name'] ?? existing['computer_name'];
-          merged['ip'] = s['ip'] ?? existing['ip'];
-          // points 以文件中已有的为准（HttpServerService 管理积分）
-          if (s['points'] != null && existing['points'] != null) {
-            // 如果现有分数不同，以现有文件为准（避免覆盖）
-            merged['points'] = existing['points'];
-          } else if (s['points'] != null) {
-            merged['points'] = s['points'];
-          }
-          mergedStudents.add(merged);
-        } else {
-          // 新学生（不在现有文件中）
-          mergedStudents.add(Map<String, dynamic>.from(s));
-        }
-      }
-      // 【修复】保留文件中独有但内存中没有的学生（防止因内存不完整而丢失数据）
-      for (final existing in existingStudents) {
-        final studentId = existing['id'] as String?;
-        if (studentId != null && !processedIds.contains(studentId)) {
-          mergedStudents.add(Map<String, dynamic>.from(existing));
-        }
-      }
-
-      final data = {
-        'class_id': classId,
-        'students': mergedStudents,
-        'updated_at': DateTime.now().toIso8601String()
-      };
-      // 【P12修复】添加 flush:true 确保数据写入磁盘
-      await file.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(data),
-        flush: true,
-      );
-    } catch (e) {
-      AppLogger.log('保存班级 $classId 数据失败: $e');
-    }
-  }
-
-  /// 保存所有学生（根据class_id分发到不同班级文件）
-  Future<void> _saveStudentsToFile() async {
-    try {
-      // 如果内存中没有学生数据，不要覆盖文件
-      if (_connectedStudentsMap.isEmpty) {
-        AppLogger.log('内存中无学生数据，跳过保存（防止覆盖已有文件）');
-        return;
-      }
-
-      // 按班级分组
-      final Map<String, List<Map<String, dynamic>>> classGroups = {};
+      if (_connectedStudentsMap.isEmpty) return;
       for (final conn in _connectedStudentsMap.values) {
-        final classId = conn.student.classId;
-        if (!classGroups.containsKey(classId)) {
-          classGroups[classId] = [];
-        }
-        classGroups[classId]!.add({
-          'id': conn.student.id,
-          'name': conn.student.name,
-          'password': conn.student.password,
-          'class_id': conn.student.classId,
-          'computer_name': conn.student.computerName,
-          'ip': conn.student.ip,
-          'points': conn.points,
-          'register_time': conn.student.registerTime.toIso8601String(),
-          'last_heartbeat': conn.lastHeartbeat.toIso8601String(),
-          'is_online': conn.isOnline,
-          // 不再持久化 status（typing/exam 是瞬态，重启后应重置）
-        });
+        await _classRepo.updatePresence(
+          conn.student.classId,
+          conn.student.id,
+          lastHeartbeat: conn.lastHeartbeat,
+          computerName: conn.student.computerName,
+          ip: conn.student.ip,
+        );
       }
-
-      // 保存每个班级
-      for (final entry in classGroups.entries) {
-        await _saveStudentToClassFile(entry.key, entry.value);
-      }
-
-      AppLogger.log('已保存 ${_connectedStudentsMap.length} 条学生记录到各班级文件');
+      AppLogger.log(
+          '已保存 ${_connectedStudentsMap.length} 条学生在线状态到数据库');
     } catch (e) {
-      AppLogger.log('保存学生记录失败: $e');
+      AppLogger.log('保存学生在线状态失败: $e');
     }
   }
-
-  // 启动服务器 - 仅启动 Socket 服务器
   Future<void> startServer() async {
     try {
       // 加载已有的学生记录
@@ -275,47 +138,41 @@ class ServerService {
   }
 
   bool get isTeacherActive => _isTeacherActive;
-
-  // 从所有班级JSON文件加载学生记录
+  /// 从数据库加载学生记录到内存
   Future<void> _loadStudentsFromFile() async {
     try {
+      final byClass = await _classRepo.allStudentsByClass();
+      // 查询成功后再替换内存表，避免数据库临时异常把在线列表清空
       _connectedStudentsMap.clear();
-
-      for (final classId in _getAllClassIds()) {
-        final file = File(_getClassFilePath(classId));
-        if (!await file.exists()) continue;
-
-        final jsonString = await file.readAsString();
-        final data = json.decode(jsonString);
-        final List<dynamic> studentsList = data['students'] ?? [];
-
-        for (final studentData in studentsList) {
-          final studentId = studentData['id'] ?? '';
+      for (final entry in byClass.entries) {
+        for (final studentData in entry.value) {
+          final studentId = studentData['id']?.toString() ?? '';
           if (studentId.isEmpty) continue;
 
           final student = StudentInfo(
             id: studentId,
-            name: studentData['name'] ?? '',
-            password: studentData['password'] ?? '',
-            classId: studentData['class_id'] ?? '',
-            computerName: studentData['computer_name'] ?? '',
-            ip: studentData['ip'] ?? '',
-            registerTime: studentData['register_time'] != null
-                ? DateTime.parse(studentData['register_time'])
-                : DateTime.now(),
+            name: studentData['name']?.toString() ?? '',
+            password: studentData['password']?.toString() ?? '',
+            classId: studentData['class_id']?.toString() ?? entry.key,
+            computerName: studentData['computer_name']?.toString() ?? '',
+            ip: studentData['ip']?.toString() ?? '',
+            registerTime: DateTime.tryParse(
+                    studentData['register_time']?.toString() ?? '') ??
+                DateTime.now(),
           );
 
+          // 在线状态不落库：重启后统一从离线开始，等 Socket 心跳重新置为在线
           _connectedStudentsMap[studentId] = StudentConnection(
             student: student,
             socket: null,
-            lastHeartbeat: studentData['last_heartbeat'] != null
-                ? DateTime.parse(studentData['last_heartbeat'])
-                : DateTime.now(),
-            isOnline: studentData['is_online'] ?? false,
-            // 不从文件读取 status（重启后统一重置为离线，由实时 Socket 消息重新设置）
-            studentStatus:
-                (studentData['is_online'] ?? false) ? 'online' : 'offline',
-            points: studentData['points'] ?? 0,
+            lastHeartbeat: DateTime.tryParse(
+                    studentData['last_heartbeat']?.toString() ?? '') ??
+                DateTime.now(),
+            isOnline: false,
+            studentStatus: 'offline',
+            points: (studentData['points'] is num)
+                ? (studentData['points'] as num).toInt()
+                : 0,
           );
         }
       }
@@ -433,46 +290,36 @@ class ServerService {
     _tryAddStudentFromFilesAsync(studentId);
     return null;
   }
-
-  /// 异步从班级文件中查找学生并添加到内存Map（不阻塞事件循环）
+  /// 从数据库按 ID 查找学生并加入在线列表
   Future<void> _tryAddStudentFromFilesAsync(String studentId) async {
     try {
-      for (final classId in _getAllClassIds()) {
-        final file = File(_getClassFilePath(classId));
-        if (!await file.exists()) continue;
+      final studentData = await _classRepo.findStudent(studentId);
+      if (studentData == null) return;
 
-        final jsonString = await file.readAsString();
-        final data = json.decode(jsonString);
-        final List<dynamic> studentsList = data['students'] ?? [];
+      final student = StudentInfo(
+        id: studentId,
+        name: studentData['name']?.toString() ?? '',
+        password: studentData['password']?.toString() ?? '',
+        classId: studentData['class_id']?.toString() ?? '',
+        computerName: studentData['computer_name']?.toString() ?? '',
+        ip: studentData['ip']?.toString() ?? '',
+        registerTime: DateTime.tryParse(
+                studentData['register_time']?.toString() ?? '') ??
+            DateTime.now(),
+      );
 
-        for (final studentData in studentsList) {
-          if (studentData['id'] == studentId) {
-            final student = StudentInfo(
-              id: studentData['id'] ?? '',
-              name: studentData['name'] ?? '',
-              password: studentData['password'] ?? '',
-              classId: studentData['class_id'] ?? '',
-              computerName: studentData['computer_name'] ?? '',
-              ip: studentData['ip'] ?? '',
-              registerTime: studentData['register_time'] != null
-                  ? DateTime.parse(studentData['register_time'])
-                  : DateTime.now(),
-            );
-
-            _connectedStudentsMap[studentId] = StudentConnection(
-              student: student,
-              socket: null,
-              lastHeartbeat: DateTime.now(),
-              isOnline: true,
-              studentStatus: 'online',
-              points: studentData['points'] ?? 0,
-            );
-            AppLogger.log('自动添加学生到在线列表: ${student.name} (ID: $studentId)');
-            _debouncedNotify();
-            return;
-          }
-        }
-      }
+      _connectedStudentsMap[studentId] = StudentConnection(
+        student: student,
+        socket: null,
+        lastHeartbeat: DateTime.now(),
+        isOnline: true,
+        studentStatus: 'online',
+        points: (studentData['points'] is num)
+            ? (studentData['points'] as num).toInt()
+            : 0,
+      );
+      AppLogger.log('自动添加学生到在线列表: ${student.name} (ID: $studentId)');
+      _debouncedNotify();
     } catch (e) {
       AppLogger.log('查找学生失败: $e');
     }
@@ -485,7 +332,7 @@ class ServerService {
     _saveDebounceTimer = Timer(const Duration(seconds: 2), () {
       if (_needsSave) {
         _needsSave = false;
-        _saveStudentsToFile();
+        _savePresence();
       }
     });
   }
@@ -507,7 +354,7 @@ class ServerService {
     _saveDebounceTimer?.cancel();
     _needsSave = false;
     // 【P15修复】无条件保存，确保 stopServer 时数据一定落盘
-    await _saveStudentsToFile();
+    await _savePresence();
   }
 
   /// 更新学生状态（从 StudentStatusProvider 调用）

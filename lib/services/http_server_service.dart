@@ -1,4 +1,5 @@
-import 'dart:async';import '../utils/app_logger.dart';
+import 'dart:async';
+import '../utils/app_logger.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -8,8 +9,17 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'typing_article_service.dart';
 import 'ai_assistant_service.dart';
+import 'database/app_database.dart';
+import 'database/class_backup.dart';
+import 'database/schema.dart';
+import 'repositories/class_repository.dart';
+import 'repositories/config_repository.dart';
+import 'repositories/exchange_repository.dart';
+import 'repositories/log_repository.dart';
+import 'repositories/score_repository.dart';
 import '../utils/app_path.dart';
 
 /// HTTP API 服务器服务
@@ -20,11 +30,27 @@ class HttpServerService {
   HttpServer? _server;
   bool _isTeacherActive = false;
   String? _activeBank; // 当前激活的题库
-  String _activeClass = '初一01班'; // 默认活跃班级
+  String _activeClass = ''; // 默认活跃班级（空表示还没有班级，启动后由第一个真实班级填充）
   int _examTimeLimit = 30; // 考试时间限制（分钟）
   int _earlySubmitMinutes = 25; // 提前交卷时间（考试开始多少分钟后可交卷）
 
-  // ============ 课堂小测全局锁与收卷 ============
+  // ============ 数据仓库（SQLite） ============
+  /// 班级与学生
+  final ClassRepository _classRepo = ClassRepository.instance;
+
+  /// 成绩 / 积分账本 / 错题
+  final ScoreRepository _scoreRepo = ScoreRepository.instance;
+
+  /// 整文档配置（exam_control / typing_config 等）
+  final ConfigRepository _configRepo = ConfigRepository.instance;
+
+  /// 积分兑换
+  final ExchangeRepository _exchangeRepo = ExchangeRepository.instance;
+
+  /// 日志（收卷请求 / 提交幂等流水）
+  final LogRepository _logRepo = LogRepository.instance;
+
+  /// 课堂小测全局锁与收卷 ============
   /// 是否禁止进入课堂小测（全局锁）
   bool _examEntryDisabled = false;
 
@@ -32,12 +58,13 @@ class HttpServerService {
   final Map<String, DateTime> _collectRequests = {};
   static const Duration _collectRequestTtl = Duration(seconds: 60);
 
-  String get examControlPath =>
-      path.join(_informationRoot, 'manage', 'exam_control.json');
-  String get examCollectPath =>
-      path.join(_informationRoot, 'manage', 'exam_collect.json');
+  /// 网页任务（学生端「任务测试」打开的页面）
+  ///
+  /// 全局只有一个任务，所有班级共用；不再按班级分别配置。
+  /// 内存缓存，启动时由 [_loadWebTaskConfig] 从 config_kv 载入。
+  Map<String, dynamic> _webTask = const {};
 
-  // ============ 性能优化：内存缓存与并发控制 ============
+  // ============ 性能优化：内存缓存 ============
   /// 【P6修复】题库缓存（bankName -> data），避免重复读取磁盘，带 LRU 限制
   final Map<String, Map<String, dynamic>> _questionBankCache = {};
 
@@ -47,95 +74,26 @@ class HttpServerService {
   /// 题库加载中的Future缓存（防止100个学生同时请求同一题库时重复读取磁盘）
   final Map<String, Future<Map<String, dynamic>?>> _questionBankLoading = {};
 
-  /// 【P7修复】学生数据缓存（classId -> students list)，避免同步文件I/O阻塞事件循环，带 LRU 限制
+  /// 学生名单内存缓存（classId -> students list）
+  ///
+  /// 保留它是为了兼容页面里的同步调用 `loadClassStudents()`；
+  /// 数据源已改为 SQLite，由 [preloadAllClassCaches] 一次查询填充。
   final Map<String, List<Map<String, dynamic>>> _studentCache = {};
 
-  /// 学生数据缓存最大条目数（防止内存无限增长）
-  static const int _maxStudentCacheSize = 100;
+  /// 班级清单缓存（由 SQLite 一次查询填充，写操作后增量维护）
+  List<String> _classIdCache = const <String>[];
 
   /// 学生ID自增计数器（从1开始）
   int _nextStudentId = 1;
 
-  /// 脏数据标记（需要写回文件的班级）
-  final Set<String> _dirtyClasses = {};
-
-  /// 批量写入定时器（防抖：500ms内多次修改合并为一次写入）
-  Timer? _flushTimer;
-
-  /// 刷新重试计数器（防止无限重试）
-  int _flushRetryCount = 0;
-
-  /// 成绩文件锁（防止并发读-改-写丢失数据）- 使用 Completer 链式锁
-  final Map<String, Completer<void>?> _scoreFileLocks = {};
-
-  /// 锁超时时间（防止死锁）
-  static const _lockTimeout = Duration(seconds: 10);
-
-  /// 【P14修复】最大重试次数（提高以应对暂时性I/O故障）
-  static const _maxFlushRetries = 10;
-
-  /// 【Y修复】熔断器状态 - 统计连续失败次数
-  int _consecutiveFailures = 0;
-
-  /// 熔断阈值（连续失败超过此值时触发熔断）
-  static const int _circuitBreakerThreshold = 5;
-
-  /// 熔断恢复时间（秒）
-  static const int _circuitBreakerResetSeconds = 30;
-
-  /// 熔断器是否处于熔断状态
-  bool _circuitBreakerOpen = false;
-
-  /// 熔断器恢复定时器
-  Timer? _circuitBreakerTimer;
-
-  /// 【Y修复】检查是否可以执行I/O操作
-  /// 如果熔断器打开，返回false并拒绝操作
-  bool _canPerformIO() {
-    if (_circuitBreakerOpen) {
-      AppLogger.log('【Y修复】熔断器已打开，拒绝I/O操作，等待恢复...');
-      return false;
-    }
-    return true;
-  }
-
-  /// 【Y修复】记录I/O操作成功，重置熔断器
-  void _recordIOSuccess() {
-    if (_consecutiveFailures > 0) {
-      _consecutiveFailures = 0;
-      AppLogger.log('【Y修复】I/O操作成功，熔断器重置');
-    }
-  }
-
-  /// 【Y修复】记录I/O操作失败，触发熔断器
-  void _recordIOFailure() {
-    _consecutiveFailures++;
-    if (_consecutiveFailures >= _circuitBreakerThreshold &&
-        !_circuitBreakerOpen) {
-      _circuitBreakerOpen = true;
-      AppLogger.log('【Y修复】熔断器已打开！连续失败次数: $_consecutiveFailures');
-      // 30秒后尝试恢复
-      _circuitBreakerTimer?.cancel();
-      _circuitBreakerTimer =
-          Timer(const Duration(seconds: _circuitBreakerResetSeconds), () {
-        _circuitBreakerOpen = false;
-        _consecutiveFailures = 0;
-        AppLogger.log('【Y修复】熔断器恢复，重新允许I/O操作');
-      });
-    }
-  }
-
-  /// 积分兑换配置（类成员变量，服务器重启前持久化）
+  /// 积分兑换配置（对外只读快照，真实数据在 SQLite）
+  ///
+  /// 兼容旧调用点（如学生管理页导出配置）：内容由数据库实时拼装，
+  /// 修改请走 [replaceExchangeConfig]。
   Map<String, dynamic> pointsExchangeConfig = {
     'items': [],
     'exchange_records': [],
   };
-
-  /// 串行化积分配置更新和兑换事务，避免并发请求同时通过库存/积分检查。
-  Future<void>? _pointsExchangeLock;
-
-  String get pointsExchangeConfigPath =>
-      path.join(_informationRoot, 'manage', 'points_exchange.json');
 
   // ============ 在线升级配置 ============
 
@@ -174,30 +132,21 @@ class HttpServerService {
   String get packageVersion =>
       _onlinePackageCache[_onlinePackageName]?.version ?? '';
 
-  String get _onlineUpdateConfigPath =>
-      path.join(_informationRoot, 'manage', 'online_update_config.json');
-
-  String get _studentVersionsPath =>
-      path.join(_informationRoot, 'manage', 'student_versions.json');
-
   /// 加载在线升级配置并扫描升级包目录
   Future<void> _loadOnlineUpdateConfig() async {
     _onlinePackageCache = _scanUpdatePackages();
 
     try {
-      final file = File(_onlineUpdateConfigPath);
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = json.decode(content) as Map<String, dynamic>;
+      final data = await _configRepo.read(DbSchema.configOnlineUpdate);
+      if (data != null) {
         _onlineUpdateEnabled = data['enabled'] as bool? ?? false;
         _onlineForceUpdate = data['force_update'] as bool? ?? false;
         _onlineTargetVersion =
             (data['target_version'] ?? '').toString().trim();
-        _onlinePackageName =
-            (data['file_name'] ?? '').toString().trim();
+        _onlinePackageName = (data['file_name'] ?? '').toString().trim();
       } else {
         await _saveOnlineUpdateConfig();
-        AppLogger.log('在线升级配置文件不存在，已创建默认配置');
+        AppLogger.log('在线升级配置不存在，已创建默认配置');
       }
     } catch (e) {
       AppLogger.log('加载在线升级配置失败: $e');
@@ -304,24 +253,13 @@ class HttpServerService {
   /// 保存在线升级配置（开关 + 强制升级 + 包名）
   Future<bool> _saveOnlineUpdateConfig() async {
     try {
-      final manageDir = Directory(path.join(_informationRoot, 'manage'));
-      if (!await manageDir.exists()) {
-        await manageDir.create(recursive: true);
-      }
-      final file = File(_onlineUpdateConfigPath);
-      final data = {
+      return await _configRepo.write(DbSchema.configOnlineUpdate, {
         'enabled': _onlineUpdateEnabled,
         'force_update': _onlineForceUpdate,
         'file_name': _onlinePackageName,
         'target_version': _onlineTargetVersion,
         'updated_at': DateTime.now().toIso8601String(),
-      };
-      final jsonString = const JsonEncoder.withIndent('  ').convert(data);
-      final tempFile = File('${file.path}.tmp');
-      await tempFile.writeAsString(jsonString, flush: true);
-      json.decode(await tempFile.readAsString()); // 原子写前先验证 JSON
-      await tempFile.rename(file.path);
-      return true;
+      });
     } catch (e) {
       AppLogger.log('保存在线升级配置失败: $e');
       return false;
@@ -336,7 +274,10 @@ class HttpServerService {
   // ============ 学生端版本上报记录 ============
 
   /// 学生端当前版本（student_id -> version），由 /check 接口持续刷新
-  Map<String, String> _studentVersions = {};
+  ///
+  /// 需求：版本上报不落库。学生端每次打开都会向教师端上报最新版本，
+  /// 教师端只在内存里维护这份映射（重启后等学生再次上报即可恢复）。
+  final Map<String, String> _studentVersions = {};
 
   Map<String, String> get studentVersions =>
       Map<String, String>.unmodifiable(_studentVersions);
@@ -351,51 +292,11 @@ class HttpServerService {
     return dist;
   }
 
-  /// 记录一个学生上报的当前版本（内存即时生效 + 原子落盘，失败不影响主流程）
+  /// 记录一个学生上报的当前版本（仅内存，不写数据库）
   Future<void> recordStudentVersion(String studentId, String version) async {
     final id = studentId.trim();
-    final v = version.trim();
     if (id.isEmpty) return;
-    if (_studentVersions[id] == v) return; // 无变化不重复写盘
-    _studentVersions[id] = v;
-    _saveStudentVersionSummary();
-  }
-
-  /// 启动时加载学生版本汇总文件
-  Future<void> _loadStudentVersions() async {
-    _studentVersions = {};
-    try {
-      final file = File(_studentVersionsPath);
-      if (!await file.exists()) return;
-      final data =
-          json.decode(await file.readAsString()) as Map<String, dynamic>;
-      final mapping = data['students'] as Map<String, dynamic>? ?? {};
-      _studentVersions = mapping.map((k, v) => MapEntry(k, v?.toString() ?? ''));
-    } catch (e) {
-      AppLogger.log('读取学生版本汇总失败: $e');
-    }
-  }
-
-  /// 原子保存学生版本汇总文件
-  Future<void> _saveStudentVersionSummary() async {
-    try {
-      final manageDir = Directory(path.join(_informationRoot, 'manage'));
-      if (!await manageDir.exists()) {
-        await manageDir.create(recursive: true);
-      }
-      final file = File(_studentVersionsPath);
-      final data = {
-        'students': _studentVersions,
-        'updated_at': DateTime.now().toIso8601String(),
-      };
-      final jsonString = const JsonEncoder.withIndent('  ').convert(data);
-      final tempFile = File('${file.path}.tmp');
-      await tempFile.writeAsString(jsonString, flush: true);
-      json.decode(await tempFile.readAsString());
-      await tempFile.rename(file.path);
-    } catch (e) {
-      AppLogger.log('保存学生版本汇总失败: $e');
-    }
+    _studentVersions[id] = version.trim();
   }
 
 
@@ -432,54 +333,37 @@ class HttpServerService {
     }
   }
 
-  Future<T> _withPointsExchangeLock<T>(Future<T> Function() action) async {
-    final previous = _pointsExchangeLock;
-    final current = Completer<void>();
-    _pointsExchangeLock = current.future;
-    if (previous != null) {
-      await previous.catchError((_) {});
-    }
-    try {
-      return await action();
-    } finally {
-      if (!current.isCompleted) current.complete();
-      if (identical(_pointsExchangeLock, current.future)) {
-        _pointsExchangeLock = null;
-      }
-    }
-  }
+  /// 兼容旧调用点：SQLite 事务已保证并发安全，无需外层串行锁
+  Future<T> _withPointsExchangeLock<T>(Future<T> Function() action) =>
+      action();
 
+  /// 加载积分兑换配置（商品 + 兑换记录）
   Future<void> _loadPointsExchangeConfig() async {
     try {
-      final file = File(pointsExchangeConfigPath);
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = json.decode(content) as Map<String, dynamic>;
-        pointsExchangeConfig = data;
-        AppLogger.log('已从本地加载积分兑换配置: $pointsExchangeConfigPath');
-      } else {
-        await _savePointsExchangeConfig();
-        AppLogger.log('积分兑换配置文件不存在，已创建默认配置');
-      }
+      final items = await _exchangeRepo.items();
+      final records = await _exchangeRepo.records();
+      pointsExchangeConfig = {
+        'items': items,
+        'exchange_records': records,
+      };
+      AppLogger.log(
+          '已从数据库加载积分兑换配置: 商品 ${items.length} / 记录 ${records.length}');
     } catch (e) {
       AppLogger.log('加载积分兑换配置失败: $e');
     }
   }
 
-  Future<bool> _savePointsExchangeConfig() async {
+  /// 用外部配置整体替换兑换商品（学生管理页保存配置时调用）
+  Future<bool> replaceExchangeConfig(Map<String, dynamic> config) async {
     try {
-      final manageDir = Directory(path.join(_informationRoot, 'manage'));
-      if (!await manageDir.exists()) {
-        await manageDir.create(recursive: true);
-      }
-      final file = File(pointsExchangeConfigPath);
-      final jsonString =
-          const JsonEncoder.withIndent('  ').convert(pointsExchangeConfig);
-      final tempFile = File('${file.path}.tmp');
-      await tempFile.writeAsString(jsonString, flush: true);
-      json.decode(await tempFile.readAsString());
-      await tempFile.rename(file.path);
-      AppLogger.log('已保存积分兑换配置到本地: $pointsExchangeConfigPath');
+      final items = (config['items'] as List<dynamic>?)
+              ?.whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList() ??
+          <Map<String, dynamic>>[];
+      await _exchangeRepo.replaceItems(items);
+      await _loadPointsExchangeConfig();
+      AppLogger.log('已保存积分兑换配置: 商品 ${items.length}');
       return true;
     } catch (e) {
       AppLogger.log('保存积分兑换配置失败: $e');
@@ -487,82 +371,173 @@ class HttpServerService {
     }
   }
 
-  /// 加载课堂小测全局锁与未过期的收卷请求
+  /// 兼容旧调用点：兑换数据已即时写入数据库
+  Future<bool> _savePointsExchangeConfig() async {
+    await _loadPointsExchangeConfig();
+    return true;
+  }
+
+  /// 加载课堂小测全局锁
+  ///
+  /// 收卷请求（原 collect_requests 表）不再持久化：60 秒 TTL 的临时指令，
+  /// 教师端重启后自然失效，只把下发/确认动作写入 logs 备查。
   Future<void> _loadExamControlState() async {
     try {
-      final controlFile = File(examControlPath);
-      if (await controlFile.exists()) {
-        final data = json.decode(await controlFile.readAsString());
-        if (data is Map) {
-          _examEntryDisabled = data['exam_entry_disabled'] == true;
-        }
+      final data = await _configRepo.read(DbSchema.configExamControl);
+      if (data != null) {
+        _examEntryDisabled = data['exam_entry_disabled'] == true;
       }
     } catch (e) {
       AppLogger.log('加载课堂小测全局锁失败: $e');
     }
 
-    try {
-      final collectFile = File(examCollectPath);
-      if (await collectFile.exists()) {
-        final data = json.decode(await collectFile.readAsString());
-        final now = DateTime.now();
-        for (final r in (data['requests'] as List<dynamic>? ?? [])) {
-          if (r is! Map) continue;
-          final studentId = r['student_id']?.toString() ?? '';
-          final issuedAt =
-              DateTime.tryParse(r['issued_at']?.toString() ?? '');
-          if (studentId.isEmpty || issuedAt == null) continue;
-          if (now.difference(issuedAt) <= _collectRequestTtl) {
-            _collectRequests[studentId] = issuedAt;
-          }
-        }
-      }
-    } catch (e) {
-      AppLogger.log('加载收卷请求失败: $e');
-    }
-
-    AppLogger.log(
-        '课堂小测控制状态: 全局锁=$_examEntryDisabled, 待收卷=${_collectRequests.length}');
+    AppLogger.log('课堂小测控制状态: 全局锁=$_examEntryDisabled, 待收卷=${_collectRequests.length}');
   }
 
   Future<void> _saveExamControlState() async {
     try {
-      final file = File(examControlPath);
-      await file.parent.create(recursive: true);
-      final data = {
+      await _configRepo.write(DbSchema.configExamControl, {
         'exam_entry_disabled': _examEntryDisabled,
         'updated_at': DateTime.now().toIso8601String(),
-      };
-      final temp = File('${file.path}.tmp');
-      await temp.writeAsString(
-          const JsonEncoder.withIndent('  ').convert(data),
-          flush: true);
-      await temp.rename(file.path);
+      });
     } catch (e) {
       AppLogger.log('保存课堂小测全局锁失败: $e');
     }
   }
 
-  Future<void> _saveCollectRequests() async {
+  /// 加载网页任务配置（全局只有一个任务，所有班级共用）
+  ///
+  /// 早期版本按班级各存一份（config_kv 里是 `{'classes': {班级: 任务}}`），
+  /// 这里兼容迁移：读到旧结构时取当前活跃班级那份，没有就用任意一份非空的。
+  Future<void> _loadWebTaskConfig() async {
     try {
-      final file = File(examCollectPath);
-      await file.parent.create(recursive: true);
-      final data = {
-        'requests': _collectRequests.entries
-            .map((e) => {
-                  'student_id': e.key,
-                  'issued_at': e.value.toIso8601String(),
-                })
-            .toList(),
-        'updated_at': DateTime.now().toIso8601String(),
-      };
-      final temp = File('${file.path}.tmp');
-      await temp.writeAsString(
-          const JsonEncoder.withIndent('  ').convert(data),
-          flush: true);
-      await temp.rename(file.path);
+      final data = await _configRepo.read(DbSchema.configWebTask);
+      _webTask = const {};
+      if (data != null) {
+        final raw = data['task'];
+        if (raw is Map) {
+          _webTask = Map<String, dynamic>.from(raw);
+        } else {
+          final legacy = _pickLegacyWebTask(data['classes']);
+          if (legacy != null) {
+            _webTask = legacy;
+            AppLogger.log('网页任务: 已从按班级配置迁移为全局任务');
+            await _saveWebTaskConfig();
+          }
+        }
+      }
     } catch (e) {
-      AppLogger.log('保存收卷请求失败: $e');
+      AppLogger.log('加载网页任务配置失败: $e');
+    }
+
+    final url = _webTask['url']?.toString() ?? '';
+    AppLogger.log('网页任务配置: ${url.isEmpty ? '未配置' : url}');
+  }
+
+  /// 从旧版 `{'classes': {班级: 任务}}` 结构中挑一份非空任务
+  Map<String, dynamic>? _pickLegacyWebTask(Object? classes) {
+    if (classes is! Map) return null;
+    final candidates = <Map<String, dynamic>>[];
+    classes.forEach((key, value) {
+      if (value is Map) {
+        final task = Map<String, dynamic>.from(value);
+        final url = task['url']?.toString() ?? '';
+        if (url.isNotEmpty) candidates.add(task);
+      }
+    });
+    if (candidates.isEmpty) return null;
+    final active = classes[_activeClass];
+    if (active is Map) {
+      final task = Map<String, dynamic>.from(active);
+      if ((task['url']?.toString() ?? '').isNotEmpty) return task;
+    }
+    return candidates.first;
+  }
+
+  Future<void> _saveWebTaskConfig() async {
+    try {
+      await _configRepo.write(DbSchema.configWebTask, {
+        'task': _webTask,
+        'updated_at': DateTime.now().toIso8601String(),
+      });
+    } catch (e) {
+      AppLogger.log('保存网页任务配置失败: $e');
+    }
+  }
+
+  /// 读取全局网页任务（未配置时返回空 Map）
+  ///
+  /// [classId] 参数仅为兼容旧调用方保留，已不再影响返回值。
+  Map<String, dynamic> getWebTask([String? classId]) {
+    if (_webTask.isEmpty) return const {};
+    return {
+      'title': _webTask['title']?.toString() ?? '',
+      'url': _webTask['url']?.toString() ?? '',
+      'enabled': _webTask['enabled'] == true,
+    };
+  }
+
+  /// 规范化任务网址：只接受 http / https，缺协议时补 https。
+  ///
+  /// 返回 `null` 表示网址非法。教师端配置页直接调用 [setWebTask]（不经
+  /// HTTP 路由），所以校验放在这里，两条路径共用同一套规则。
+  static String? normalizeWebTaskUrl(String raw) {
+    final url = raw.trim();
+    if (url.isEmpty) return '';
+    // 已带协议（含 file:// 这类）必须先校验，否则会被拼成
+    // https://file:///... 这种能通过 Uri 校验的伪地址。
+    final candidate =
+        url.contains('://') ? url : 'https://$url';
+    final uri = Uri.tryParse(candidate);
+    if (uri == null || !uri.hasAuthority) return null;
+    if (uri.scheme != 'http' && uri.scheme != 'https') return null;
+    return uri.toString();
+  }
+
+  /// 写入全局网页任务；[url] 为空表示清除任务
+  ///
+  /// [url] 非法（非 http/https）时返回 false。
+  /// [classId] 参数仅为兼容旧调用方保留，已不再影响行为。
+  Future<bool> setWebTask({
+    String? classId,
+    required String title,
+    required String url,
+    required bool enabled,
+  }) async {
+    final normalized = normalizeWebTaskUrl(url);
+    if (normalized == null) return false;
+    if (normalized.isEmpty) {
+      _webTask = const {};
+    } else {
+      _webTask = {
+        'title': title,
+        'url': normalized,
+        'enabled': enabled,
+      };
+    }
+    await _saveWebTaskConfig();
+    return true;
+  }
+
+  /// 当前全局网页任务，供教师端配置页回显
+  Map<String, dynamic> get webTask => Map.unmodifiable(_webTask);
+
+  /// 记录收卷相关动作到 logs（原 collect_requests 表的持久化位置）
+  Future<void> _logCollectRequests(
+    List<String> studentIds, {
+    required String classId,
+    required String action,
+    String message = '',
+  }) async {
+    try {
+      await _logRepo.logCollectRequest(
+        classId: classId,
+        studentIds: studentIds,
+        action: action,
+        message: message,
+      );
+    } catch (e) {
+      AppLogger.log('写入收卷日志失败: $e');
     }
   }
 
@@ -616,25 +591,20 @@ class HttpServerService {
     return sanitized;
   }
 
-  String get _typingConfigPath =>
-      path.join(_informationRoot, 'manage', 'typing_config.json');
-
   Future<void> _loadTypingConfig() async {
     try {
-      final file = File(_typingConfigPath);
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = json.decode(content) as Map<String, dynamic>;
+      final data = await _configRepo.read(DbSchema.configTypingConfig);
+      if (data != null) {
         if (data.containsKey('chinese') && data['chinese'] is Map) {
           typingConfig['chinese'] = data['chinese'];
         }
         if (data.containsKey('english') && data['english'] is Map) {
           typingConfig['english'] = data['english'];
         }
-        AppLogger.log('已从本地加载打字配置: $_typingConfigPath');
+        AppLogger.log('已从数据库加载打字配置');
       } else {
         await _saveTypingConfig();
-        AppLogger.log('打字配置文件不存在，已创建默认配置');
+        AppLogger.log('打字配置不存在，已创建默认配置');
       }
     } catch (e) {
       AppLogger.log('加载打字配置失败: $e');
@@ -643,39 +613,15 @@ class HttpServerService {
 
   Future<bool> _saveTypingConfig() async {
     try {
-      final manageDir = Directory(path.join(_informationRoot, 'manage'));
-      if (!await manageDir.exists()) {
-        await manageDir.create(recursive: true);
-      }
-
-      final file = File(_typingConfigPath);
-      final tempFile = File('${file.path}.tmp');
-
-      // 1. 写入临时文件
-      final jsonString =
-          const JsonEncoder.withIndent('  ').convert(typingConfig);
-      await tempFile.writeAsString(jsonString, flush: true);
-
-      // 2. 验证 JSON 格式
-      json.decode(await tempFile.readAsString());
-
-      // 3. 原子替换
-      if (await file.exists()) {
-        await file.delete();
-      }
-      await tempFile.rename(file.path);
-
-      AppLogger.log('已保存打字配置到本地: $_typingConfigPath');
-      return true;
+      final ok = await _configRepo.write(DbSchema.configTypingConfig, {
+        'chinese': typingConfig['chinese'],
+        'english': typingConfig['english'],
+        'updated_at': DateTime.now().toIso8601String(),
+      });
+      if (ok) AppLogger.log('已保存打字配置到数据库');
+      return ok;
     } catch (e) {
       AppLogger.log('保存打字配置失败: $e');
-      // 清理临时文件
-      try {
-        final tempFile = File('$_typingConfigPath.tmp');
-        if (await tempFile.exists()) {
-          await tempFile.delete();
-        }
-      } catch (_) {}
       return false;
     }
   }
@@ -690,102 +636,119 @@ class HttpServerService {
   String get questionBankDir => path.join(_projectRoot, '题库');
   String get _informationRoot => path.join(_projectRoot, 'information');
 
-  String _getClassDir(String classId) =>
-      path.join(_informationRoot, sanitizeFileName(classId));
-  Future<void> _ensureClassDir(String classId) async {
-    final dir = Directory(_getClassDir(classId));
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
+  /// 旧文件名 -> 表名（兼容旧调用点传入的文件名）
+  String? _tableOfScoreFile(String fileName) =>
+      ScoreRepository.legacyFileToTable[fileName];
+
+  /// 宽松取数：任务网页多半用 JS 提交，数值可能是 int / double / 字符串
+  static double _asDouble(Object? value, {double fallback = 0}) {
+    if (value == null) return fallback;
+    if (value is num) return value.toDouble();
+    return double.tryParse(value.toString().trim()) ?? fallback;
   }
 
-  String _getScoreClassDir(String classId) => _getClassDir(classId);
-  Future<void> _ensureScoreDir(String classId) async =>
-      _ensureClassDir(classId);
-  String _getClassFilePath(String classId) =>
-      path.join(_getClassDir(classId), 'use_list.json');
+  /// 读取网页成绩回传的请求体
+  ///
+  /// 调用方是运行在 WebView 里的第三方任务网页，写法不可控：
+  ///   - `fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}})`
+  ///   - `fetch(url, {method:'POST', body: new URLSearchParams({...})})`
+  ///   - 传统 `XMLHttpRequest` + 表单编码
+  ///   - `?student_id=xxx` 之类的查询串兜底
+  /// 这里三种都接受，查询串优先级最低（只补缺失字段）。
+  Future<Map<String, dynamic>> _readWebTaskScoreBody(Request request) async {
+    final result = <String, dynamic>{};
+    final body = await request.readAsString();
+    final trimmed = body.trim();
 
+    if (trimmed.isNotEmpty) {
+      if (trimmed.startsWith('{')) {
+        final decoded = json.decode(trimmed);
+        if (decoded is Map) result.addAll(Map<String, dynamic>.from(decoded));
+      } else {
+        // 表单编码 / URLSearchParams
+        final params = Uri.splitQueryString(trimmed);
+        result.addAll(params);
+      }
+    }
+
+    // 查询串兜底（不覆盖 body 里已有的值）
+    for (final entry in request.url.queryParameters.entries) {
+      result.putIfAbsent(entry.key, () => entry.value);
+    }
+    return result;
+  }
+
+  /// 在 SQLite 事务内对某班级某张成绩表做「读 → 改 → 写」
+  ///
+  /// 保留原有 `updater(Map data)` 的调用形态，让 20+ 处业务代码无需改动；
+  /// 内部用事务替代原来的文件锁 + 原子 rename，天然避免并发丢数据。
   Future<bool> _withScoreFileLock(String classId, String fileName,
       void Function(Map<String, dynamic> data) updater) async {
-    final lockKey =
-        '${sanitizeFileName(classId)}/${sanitizeFileName(fileName)}';
-    final previous = _scoreFileLocks[lockKey];
-    if (previous != null && !previous.isCompleted) {
-      try {
-        // 等待前一个写入完成；超时不能强制移除锁，否则会并发读改写同一文件。
-        await previous.future.timeout(_lockTimeout);
-      } on TimeoutException {
-        AppLogger.log('警告: 等待成绩文件锁超时，取消本次写入: $lockKey');
-        return false;
-      } catch (e) {
-        AppLogger.log('等待成绩文件锁失败，取消本次写入: $e');
-        return false;
-      }
-    }
-    final completer = Completer<void>();
-    _scoreFileLocks[lockKey] = completer;
-    try {
-      final data = await _readScoreFileAsync(classId, fileName);
-      if (!data.containsKey('records') || data['records'] == null) {
-        data['records'] = <Map<String, dynamic>>[];
-      }
-      updater(data);
-      return await _writeScoreFile(classId, fileName, data);
-    } catch (e) {
-      AppLogger.log('成绩文件操作失败: $e');
+    final table = _tableOfScoreFile(fileName);
+    if (table == null) {
+      AppLogger.log('未知的成绩文件名: $fileName');
       return false;
-    } finally {
-      if (!completer.isCompleted) completer.complete();
-      if (_scoreFileLocks[lockKey] == completer) {
-        _scoreFileLocks.remove(lockKey);
-      }
+    }
+    try {
+      return await AppDatabase.instance.transaction<bool>((txn) async {
+        final rows = await txn.query(
+          table,
+          where: 'class_id = ?',
+          whereArgs: [classId],
+          orderBy: 'id ASC',
+        );
+        final data = <String, dynamic>{
+          'records': rows.map(ScoreRepository.rowToRecord).toList(),
+        };
+        updater(data);
+
+        final records = (data['records'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+
+        // 整体重写该班级的记录：事务内先删后插，保证与内存视图一致
+        await txn.delete(
+          table,
+          where: 'class_id = ?',
+          whereArgs: [classId],
+        );
+        if (records.isNotEmpty) {
+          final batch = txn.batch();
+          for (final record in records) {
+            batch.insert(
+              table,
+              ScoreRepository.recordToRow(table, classId, record),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+          await batch.commit(noResult: true);
+        }
+        return true;
+      });
+    } catch (e) {
+      AppLogger.log('成绩表操作失败($table): $e');
+      return false;
     }
   }
 
+  /// 读取某班级某张成绩表（旧 `{'records': [...]}` 结构）
   Future<Map<String, dynamic>> _readScoreFileAsync(
       String classId, String fileName) async {
+    final table = _tableOfScoreFile(fileName);
+    if (table == null) return {'records': <Map<String, dynamic>>[]};
     try {
-      final file = File(path.join(_getScoreClassDir(classId), fileName));
-      if (!await file.exists()) return {'records': []};
-      final content = await file.readAsString();
-      return json.decode(content) as Map<String, dynamic>;
+      return await _scoreRepo.recordsDocument(classId, table);
     } catch (e) {
-      return {'records': []};
+      return {'records': <Map<String, dynamic>>[]};
     }
   }
 
-  Future<bool> _writeScoreFile(
-      String classId, String fileName, Map<String, dynamic> data) async {
-    if (!_canPerformIO()) {
-      AppLogger.log('【Y修复】熔断器打开中，跳过成绩文件写入');
-      return false;
-    }
-    try {
-      await _ensureScoreDir(classId);
-      final file = File(path.join(_getScoreClassDir(classId), fileName));
-      final jsonString = const JsonEncoder.withIndent('  ').convert(data);
-      final tempFile = File('${file.path}.tmp');
-      await tempFile.writeAsString(jsonString, flush: true);
-      // 写入后先校验 JSON，再替换正式文件。
-      json.decode(await tempFile.readAsString());
-      if (await file.exists()) {
-        final backup = File('${file.path}.bak');
-        await file.copy(backup.path);
-      }
-      await tempFile.rename(file.path);
-      _recordIOSuccess();
-      return true;
-    } catch (e) {
-      _recordIOFailure();
-      AppLogger.log('写入成绩文件失败: $e');
-      return false;
-    }
-  }
-
-  /// 写入并回读核验：确认带 [submissionId] 的记录已真实落盘。
+  /// 写入并核验：确认带 [submissionId] 的记录已真实落库。
   ///
-  /// "已落盘" = 原子写入成功（flush + JSON 校验 + rename）且重新读取文件
-  /// 能找到该 `submission_id` 的记录；仅写入成功但回读不到时视为未落盘。
+  /// SQLite 下「已落库」= 事务提交成功且 logs 表已登记该 submission_id
+  /// （成绩表本身不再保存 submission_id，幂等由 logs 流水承担）。
+  // ignore: unused_element
   Future<bool> _writeAndVerifyRecord(
     String classId,
     String fileName,
@@ -795,83 +758,81 @@ class HttpServerService {
     final written = await _withScoreFileLock(classId, fileName, updater);
     if (!written) return false;
     if (submissionId.isEmpty) return true;
-    final data = await _readScoreFileAsync(classId, fileName);
-    final records = (data['records'] as List<dynamic>?) ?? <dynamic>[];
-    return records.any(
-        (r) => r is Map && r['submission_id']?.toString() == submissionId);
+    return _logRepo.hasSubmission(classId, submissionId);
   }
 
+  /// 学生积分缓存。键形如 `初一01班|1791900127840`。
+  ///
+  /// v050 之前键只有 studentId，同一学生换班后不同班级的读数会互相覆盖；
+  /// 现在积分按班级隔离，缓存也必须带班级。
   final Map<String, int> _studentPointsCache = {};
   final Map<String, int> _todayPointsCache = {};
 
-  /// 同步学生总积分：从成绩表中累加所有积分（与学生端得分×10%规则一致）
+  static String _pointsKey(String classId, String studentId) =>
+      '$classId|$studentId';
+
+  int? _cachedPoints(String classId, String studentId) =>
+      _studentPointsCache[_pointsKey(classId, studentId)];
+
+  void _setCachedPoints(String classId, String studentId, int points) {
+    _studentPointsCache[_pointsKey(classId, studentId)] = points;
+  }
+
+  bool _hasCachedPoints(String classId, String studentId) =>
+      _studentPointsCache.containsKey(_pointsKey(classId, studentId));
+
+  /// 同步单个学生的总积分。
+  ///
+  /// v050 起总积分只 SUM [DbSchema.pointsLedgerTable] 一张账本
+  /// （小测/打字/网页任务按任务去重取最高分，手动调整与兑换逐条累加），
+  /// 不再分别查 4 张成绩表。
   Future<void> _syncStudentTotalPoints(String classId, String studentId) async {
     try {
-      int totalPoints = 0;
-
-      // 累加小测积分（去重：同一考试只计最高分对应的积分，防止重复提交累加积分）
-      final examData = await _readScoreFileAsync(classId, '小测成绩表.json');
-      final Map<String, ({int points, double score})> bestExamPoints = {};
-      for (final r in (examData['records'] as List<dynamic>? ?? [])) {
-        final record = r as Map<String, dynamic>;
-        if (record['student_id'] == studentId) {
-          final examName = record['exam_name'] as String? ?? '';
-          final points = (record['points'] as num?)?.toInt() ?? 0;
-          final score = (record['score'] as num?)?.toDouble() ?? 0;
-          final existing = bestExamPoints[examName];
-          if (existing == null || score > existing.score) {
-            bestExamPoints[examName] = (points: points, score: score);
-          }
-        }
-      }
-      for (final entry in bestExamPoints.entries) {
-        totalPoints += entry.value.points;
-      }
-
-      // 累加打字积分（打字记录已通过 submission_id 去重，直接累加）
-      final typingData = await _readScoreFileAsync(classId, '中英文打字成绩表.json');
-      for (final r in (typingData['records'] as List<dynamic>? ?? [])) {
-        final record = r as Map<String, dynamic>;
-        if (record['student_id'] == studentId) {
-          totalPoints += (record['points'] as num?)?.toInt() ?? 0;
-        }
-      }
-
-      // 累加手动调整（update-points 产生的 delta 记录，可正可负）
-      final adjustData = await _readScoreFileAsync(classId, '积分调整表.json');
-      for (final r in (adjustData['records'] as List<dynamic>? ?? [])) {
-        final record = r as Map<String, dynamic>;
-        if (record['student_id'] == studentId) {
-          totalPoints += (record['delta'] as num?)?.toInt() ?? 0;
-        }
-      }
-
-      // 扣减兑换消耗（exchange_records 持久保存了每笔兑换的积分成本，
-      // 不扣回会导致下一次成绩同步把兑换扣掉的积分"加回来"）
-      for (final r in (pointsExchangeConfig['exchange_records']
-              as List<dynamic>? ??
-          [])) {
-        if (r is Map && r['student_id']?.toString() == studentId) {
-          totalPoints -= (r['points_cost'] as num?)?.toInt() ?? 0;
-        }
-      }
-
-      // 总积分不为负
-      if (totalPoints < 0) totalPoints = 0;
-
-      _studentPointsCache[studentId] = totalPoints;
+      final totalPoints =
+          await _scoreRepo.studentTotalPoints(classId, studentId);
+      _setCachedPoints(classId, studentId, totalPoints);
 
       final students = loadClassStudents(classId);
-      final index = students.indexWhere((s) => s['id'] == studentId);
+      final index =
+          students.indexWhere((s) => s['id']?.toString() == studentId);
       if (index != -1) {
         students[index]['points'] = totalPoints;
         _studentCache[classId] = students;
-        _dirtyClasses.add(classId);
-        _scheduleFlush();
-        AppLogger.log('同步积分: $studentId 总积分=$totalPoints');
+        await _classRepo.updatePoints(classId, studentId, totalPoints);
+        AppLogger.log('同步积分: $classId/$studentId 总积分=$totalPoints');
       }
     } catch (e) {
       AppLogger.log('同步积分失败: $e');
+    }
+  }
+
+  /// 按账本整体刷新某个班级全部学生的积分（教师端切班时调用）。
+  ///
+  /// 一条窗口函数 SQL 取出全班总分后逐人回写 `students.points`，
+  /// 保证教师端看到的积分就是「当前班级」的账本值，而不是历史快照。
+  Future<void> resyncClassPoints(String classId) async {
+    if (classId.isEmpty) return;
+    try {
+      final totals = await _scoreRepo.ledgerTotalsOfClass(classId);
+      var students = loadClassStudents(classId);
+      if (students.isEmpty) {
+        students = await loadClassStudentsAsync(classId);
+      }
+      var changed = 0;
+      for (final student in students) {
+        final studentId = student['id']?.toString() ?? '';
+        if (studentId.isEmpty) continue;
+        final total = totals[studentId] ?? 0;
+        _setCachedPoints(classId, studentId, total);
+        if (_parsePointsValue(student['points']) == total) continue;
+        student['points'] = total;
+        await _classRepo.updatePoints(classId, studentId, total);
+        changed++;
+      }
+      if (students.isNotEmpty) _studentCache[classId] = students;
+      AppLogger.log('班级积分刷新: $classId 共 ${students.length} 人，修正 $changed 人');
+    } catch (e) {
+      AppLogger.log('班级积分刷新失败($classId): $e');
     }
   }
 
@@ -883,23 +844,37 @@ class HttpServerService {
 
   /// 读取学生当前存储的积分（不做重算）
   int _storedStudentPoints(String classId, String studentId) {
+    final cached = _cachedPoints(classId, studentId);
+    if (cached != null) return cached;
     final students = loadClassStudents(classId);
-    final index = students.indexWhere((s) => s['id'] == studentId);
+    final index =
+        students.indexWhere((s) => s['id']?.toString() == studentId);
     if (index == -1) return 0;
     return _parsePointsValue(students[index]['points']);
   }
 
-  /// 获取学生当前权威积分（小测 + 打字 + 手动调整 − 兑换消耗）
-  /// 会先按账本重算一次；找不到学生返回 null
-  Future<int?> getStudentAuthoritativePoints(String studentId) async {
-    for (final classId in getAllClassIds()) {
-      final students = loadClassStudents(classId);
-      final index = students.indexWhere((s) => s['id'] == studentId);
+  /// 获取学生当前权威积分（只读 points_ledger 一张账本）
+  ///
+  /// [classId] 非空时只按该班级计算（教师端按当前选择班级显示）；
+  /// 为空时先查活跃班级，再遍历全部班级。找不到学生返回 null。
+  Future<int?> getStudentAuthoritativePoints(String studentId,
+      {String? classId}) async {
+    final ordered = <String>[
+      if (classId != null && classId.isNotEmpty) classId,
+      if (_activeClass.isNotEmpty) _activeClass,
+      ...getAllClassIds(),
+    ];
+    final seen = <String>{};
+    for (final candidate in ordered) {
+      if (!seen.add(candidate)) continue;
+      final students = loadClassStudents(candidate);
+      final index =
+          students.indexWhere((s) => s['id']?.toString() == studentId);
       if (index == -1) continue;
 
-      await _syncStudentTotalPoints(classId, studentId);
-      return _studentPointsCache[studentId] ??
-          _storedStudentPoints(classId, studentId);
+      await _syncStudentTotalPoints(candidate, studentId);
+      return _cachedPoints(candidate, studentId) ??
+          _storedStudentPoints(candidate, studentId);
     }
     return null;
   }
@@ -908,7 +883,7 @@ class HttpServerService {
     for (final classId in getAllClassIds()) {
       final students = loadClassStudents(classId);
       for (final s in students) {
-        if (s['id'] == studentId) return classId;
+        if (s['id']?.toString() == studentId) return classId;
       }
     }
     return null;
@@ -1031,53 +1006,27 @@ class HttpServerService {
     } else {
       _studentCache.clear();
     }
-    _enforceCacheLimit(_studentCache, _maxStudentCacheSize);
   }
 
-  /// 【热更新】强制从磁盘重新读取班级学生数据并覆盖缓存。
-  /// 供教师端"保存/删除/同步/刷新"以及学生登录前调用，
-  /// 确保任何时刻读取的都是磁盘上的最新名单（缓存失效、WPS 手工修改等场景）。
+  /// 【热更新】强制从数据库重新读取班级学生数据并覆盖缓存。
+  ///
+  /// 旧实现需要防「脏数据被磁盘覆盖」，改 SQLite 后写入即落库，
+  /// 缓存与库天然一致，这里只做纯粹的重新加载。
   Future<bool> refreshClassFromDisk(String classId) async {
-    // 【修复】班级存在未落盘的脏数据时禁止用磁盘内容覆盖缓存：
-    // 缓存里可能已有刚注册、尚未写入 use_list.json 的新学生，
-    // 此时重读磁盘（旧数据/文件不存在）会清掉较新的缓存，
-    // 随后脏数据落盘时缓存为空 → 用空名单覆盖文件，学生记录丢失。
-    if (_dirtyClasses.contains(classId)) {
-      AppLogger.log('跳过刷新班级 $classId：存在待落盘的新数据，以缓存为准');
-      return true;
-    }
     try {
-      final file = File(_getClassFilePath(classId));
-      if (!await file.exists()) {
-        _studentCache.remove(classId);
-        return true;
-      }
-      final content = await file.readAsString();
-      final data = json.decode(content) as Map<String, dynamic>;
-      final students =
-          (data['students'] as List<dynamic>?)?.cast<Map<String, dynamic>>() ??
-              [];
+      final students = await _classRepo.studentsOf(classId);
       _studentCache[classId] = students;
       return true;
     } catch (e) {
       AppLogger.log('重新加载班级 $classId 学生数据失败: $e');
-      // 读取失败时清掉缓存，让后续读取按需重载，避免继续使用过期数据
       _studentCache.remove(classId);
-      _enforceCacheLimit(_studentCache, _maxStudentCacheSize);
       return false;
     }
   }
 
-  /// 【热更新】立即把指定班级的缓存落盘（取消防抖等待）。
-  /// 教师端"保存修改/添加学生/删除学生"后调用，让磁盘数据与缓存即时一致，
-  /// 后续学生登录用 force-disks 重读时拿到的就是最新数据。
+  /// 兼容旧调用点：SQLite 下写入已即时提交，无需再「落盘」
   Future<void> flushClassStudentsNow(String classId) async {
-    if (_studentCache.containsKey(classId) && !_dirtyClasses.contains(classId)) {
-      // 缓存已是最新且无脏数据，无需写盘
-      return;
-    }
-    if (!_dirtyClasses.contains(classId)) _dirtyClasses.add(classId);
-    await _flushAllDirty();
+    // 空实现：所有写操作已即时提交到数据库。
   }
 
   void _enforceCacheLimit(Map cache, int maxSize) {
@@ -1088,100 +1037,202 @@ class HttpServerService {
     }
   }
 
+  /// 全部班级 ID（来自 classes 表；查询失败时回退到缓存快照）
   Future<List<String>> getAllClassIdsAsync() async {
-    final dir = Directory(_informationRoot);
-    if (!await dir.exists()) return [];
-    final classes = <String>[];
-    await for (final entity in dir.list()) {
-      if (entity is Directory) {
-        final useListFile = File(path.join(entity.path, 'use_list.json'));
-        if (await useListFile.exists()) {
-          classes.add(path.basename(entity.path));
-        }
-      }
-    }
-    return classes;
-  }
-
-  List<String> getAllClassIds() {
-    final dir = Directory(_informationRoot);
-    if (!dir.existsSync()) return [];
-    final classes = <String>[];
-    for (final entity in dir.listSync()) {
-      if (entity is Directory) {
-        final useListFile = File(path.join(entity.path, 'use_list.json'));
-        if (useListFile.existsSync()) {
-          classes.add(path.basename(entity.path));
-        }
-      }
-    }
-    return classes;
-  }
-
-  List<Map<String, dynamic>> loadClassStudents(String classId) {
-    if (_studentCache.containsKey(classId)) return _studentCache[classId]!;
-    // 缓存未命中时，从磁盘同步加载
     try {
-      final file = File(_getClassFilePath(classId));
-      if (!file.existsSync()) return [];
-      final content = file.readAsStringSync();
-      final data = json.decode(content) as Map<String, dynamic>;
-      final students =
-          (data['students'] as List<dynamic>?)?.cast<Map<String, dynamic>>() ??
-              [];
-      _studentCache[classId] = students;
-      return students;
+      final classes = await _classRepo.allClassIds();
+      _classIdCache = classes;
+      return classes;
     } catch (e) {
-      AppLogger.log('同步加载班级 $classId 学生数据失败: $e');
-      return [];
+      AppLogger.log('读取班级列表失败: $e');
+      return _classIdCache;
     }
+  }
+
+  /// 同步版本：返回最近一次查询缓存的班级列表
+  List<String> getAllClassIds() => _classIdCache;
+
+  /// 创建班级（v051）：班级名由调用方按「<年份>级<两位班号>班」拼好。
+  ///
+  /// 已存在同名班级时返回 false，不做任何修改。
+  Future<bool> createClass(String classId) async {
+    final name = classId.trim();
+    if (name.isEmpty) return false;
+    try {
+      final existing = await _classRepo.allClassIds();
+      if (existing.contains(name)) return false;
+      await _classRepo.ensureClass(name);
+      _studentCache[name] = <Map<String, dynamic>>[];
+      await _refreshClassIdCache();
+      AppLogger.log('创建班级: $name');
+      return true;
+    } catch (e) {
+      AppLogger.log('创建班级失败($name): $e');
+      return false;
+    }
+  }
+
+  /// 重命名班级（v051）：把整班学生与历史成绩/错题/积分记录搬到新名字下。
+  ///
+  /// 用于「初一01班 → 2026级01班」这类命名统一。目标班级已有学生时拒绝执行，
+  /// 整个过程在单个事务里完成，失败时旧班级保持原样。
+  Future<bool> renameClass(String oldClassId, String newClassId) async {
+    final from = oldClassId.trim();
+    final to = newClassId.trim();
+    if (from.isEmpty || to.isEmpty || from == to) return false;
+    try {
+      final moved = await AppDatabase.instance.transaction<bool>((txn) async {
+        final occupied = await txn.query(
+          DbSchema.studentsTable,
+          columns: ['id'],
+          where: 'class_id = ?',
+          whereArgs: [to],
+          limit: 1,
+        );
+        if (occupied.isNotEmpty) return false;
+        await _classRepo.moveStudents(
+          oldClassId: from,
+          newClassId: to,
+          deleteOldClass: false,
+          executor: txn,
+        );
+        await _scoreRepo.moveClassRecords(
+          oldClassId: from,
+          newClassId: to,
+          executor: txn,
+        );
+        await _classRepo.deleteClass(from, executor: txn);
+        return true;
+      });
+      if (!moved) return false;
+      _studentCache.remove(from);
+      await preloadAllClassCaches();
+      AppLogger.log('重命名班级: $from -> $to');
+      return true;
+    } catch (e) {
+      AppLogger.log('重命名班级失败($from -> $to): $e');
+      return false;
+    }
+  }
+
+  /// 删除班级（v053）：先把该班数据打包备份，再整班清除。
+  ///
+  /// 备份落在 `class_backup/`，不在界面展示；备份失败时：
+  /// [keepDataOnBackupFailure] 为 true（默认）则放弃删除并返回 null，
+  /// 确保老师不会在「没有备份」的情况下丢掉班级数据。
+  ///
+  /// 返回备份 zip 路径；删除失败或主动放弃时返回 null。
+  Future<String?> deleteClassWithBackup(
+    String classId, {
+    bool keepDataOnBackupFailure = true,
+  }) async {
+    final id = classId.trim();
+    if (id.isEmpty) return null;
+    try {
+      final existing = await _classRepo.allClassIds();
+      if (!existing.contains(id)) return null;
+
+      final backupPath = await ClassBackup.exportClass(id);
+      if (backupPath == null && keepDataOnBackupFailure) {
+        AppLogger.log('班级备份失败，放弃删除: $id');
+        return null;
+      }
+
+      // 待收卷队列以学生 id 为键，删除前先记录，稍后一并清掉
+      final studentIds = _studentCache[id]
+              ?.map((s) => s['id']?.toString() ?? '')
+              .where((s) => s.isNotEmpty)
+              .toList() ??
+          const <String>[];
+
+      await AppDatabase.instance.transaction<void>((txn) async {
+        for (final table in ClassBackup.classScopedTables) {
+          try {
+            await txn.delete(
+              table,
+              where: 'class_id = ?',
+              whereArgs: [id],
+            );
+          } catch (e) {
+            // 单表失败不阻断其它表清理
+            AppLogger.log('删除 $table 中 $id 的记录失败（跳过）: $e');
+          }
+        }
+        // students 有 ON DELETE CASCADE，这里显式删一次更直观
+        await txn.delete(
+          DbSchema.studentsTable,
+          where: 'class_id = ?',
+          whereArgs: [id],
+        );
+        await _classRepo.deleteClass(id, executor: txn);
+      });
+
+      _studentCache.remove(id);
+      for (final studentId in studentIds) {
+        _collectRequests.remove(studentId);
+      }
+      await preloadAllClassCaches();
+
+      // 被删的是当前活跃班级时，回退到剩余班级的第一个（与启动逻辑一致）
+      if (_activeClass == id) {
+        final remaining = await _classRepo.allClassIds();
+        _activeClass = remaining.isEmpty ? '' : remaining.first;
+        AppLogger.log('活跃班级已切换到: $_activeClass');
+      }
+
+      AppLogger.log('已删除班级: $id（备份: $backupPath）');
+      return backupPath;
+    } catch (e) {
+      AppLogger.log('删除班级失败($id): $e');
+      return null;
+    }
+  }
+
+  /// 同步读取班级名单：只读内存缓存
+  ///
+  /// 数据源为 SQLite，缓存由 [preloadAllClassCaches] 或
+  /// [refreshClassFromDisk] 填充；未命中时返回空列表，
+  /// 需要数据请改用 [loadClassStudentsAsync]。
+  List<Map<String, dynamic>> loadClassStudents(String classId) {
+    return _studentCache[classId] ?? <Map<String, dynamic>>[];
   }
 
   Future<List<Map<String, dynamic>>> loadClassStudentsAsync(
       String classId) async {
     if (_studentCache.containsKey(classId)) return _studentCache[classId]!;
     try {
-      final file = File(_getClassFilePath(classId));
-      if (!await file.exists()) return [];
-      final content = await file.readAsString();
-      final data = json.decode(content) as Map<String, dynamic>;
-      final students =
-          (data['students'] as List<dynamic>?)?.cast<Map<String, dynamic>>() ??
-              [];
+      final students = await _classRepo.studentsOf(classId);
       _studentCache[classId] = students;
       return students;
     } catch (e) {
-      return [];
+      AppLogger.log('异步加载班级 $classId 学生数据失败: $e');
+      return <Map<String, dynamic>>[];
     }
   }
 
   /// 【性能优化】预热所有班级的学生缓存。
-  /// 并行异步读取每个班级的 JSON，填充 _studentCache，
-  /// 让 UI（如学生管理页 build 内）随后的同步 loadClassStudents 全部命中内存缓存，
-  /// 避免在界面绘制过程中出现同步磁盘 I/O 造成卡顿。
+  ///
+  /// SQLite 下一次查询即可取回全部班级名单，不再逐目录读 JSON，
+  /// 让 UI（如学生管理页 build 内）的同步 loadClassStudents 全部命中内存缓存。
   Future<void> preloadAllClassCaches() async {
-    final classes = await getAllClassIdsAsync();
-    await Future.wait(classes.map(loadClassStudentsAsync));
+    try {
+      final byClass = await _classRepo.allStudentsByClass();
+      _studentCache
+        ..clear()
+        ..addAll(byClass);
+      _classIdCache = await _classRepo.allClassIds();
+    } catch (e) {
+      AppLogger.log('预热班级缓存失败: $e');
+    }
   }
 
   Future<bool> replaceClassStudents(
       String classId, List<Map<String, dynamic>> students) async {
     try {
-      await _ensureClassDir(classId);
-      final file = File(_getClassFilePath(classId));
-      final temp = File('${file.path}.replace.tmp');
-      final data = {
-        'class_id': classId,
-        'students': students.map(Map<String, dynamic>.from).toList(),
-        'updated_at': DateTime.now().toIso8601String(),
-      };
-      final encoded = const JsonEncoder.withIndent('  ').convert(data);
-      await temp.writeAsString(encoded, flush: true);
-      json.decode(await temp.readAsString());
-      await temp.rename(file.path);
+      await _classRepo.replaceStudents(classId, students);
       _studentCache[classId] =
           students.map((s) => Map<String, dynamic>.from(s)).toList();
-      _dirtyClasses.remove(classId);
+      await _refreshClassIdCache();
       return true;
     } catch (e) {
       AppLogger.log('替换班级 $classId 学生数据失败: $e');
@@ -1189,187 +1240,78 @@ class HttpServerService {
     }
   }
 
-  Future<void> saveStudentToClass(
+  Future<bool> saveStudentToClass(
       String classId, Map<String, dynamic> student) async {
     try {
-      final dir = Directory(_informationRoot);
-      if (!dir.existsSync()) dir.createSync(recursive: true);
+      await _classRepo.upsertStudent(classId, student);
       final students = loadClassStudents(classId);
       final index = students.indexWhere((s) => s['id'] == student['id']);
       if (index != -1) {
-        students[index] = student;
+        students[index] = Map<String, dynamic>.from(student);
       } else {
-        students.add(student);
+        students.add(Map<String, dynamic>.from(student));
       }
       _studentCache[classId] = students;
-      _dirtyClasses.add(classId);
-      _scheduleFlush();
+      await _refreshClassIdCache();
+      return true;
     } catch (e) {
       AppLogger.log('保存学生到班级 $classId 失败: $e');
+      return false;
     }
   }
 
-  void _scheduleFlush() {
-    _flushTimer?.cancel();
-    _flushTimer = Timer(const Duration(milliseconds: 500), _flushDirtyClasses);
-  }
-
-  /// 【修复】刷新脏数据时，合并已有文件数据后再写入
-  /// 避免覆盖 ServerService 写入的 last_heartbeat、is_online 等字段
-  Future<void> _flushDirtyClasses() async {
-    final classesToFlush = _dirtyClasses.toList();
-    _dirtyClasses.clear();
-    final dir = Directory(_informationRoot);
-    if (!dir.existsSync()) dir.createSync(recursive: true);
-
-    for (final classId in classesToFlush) {
-      try {
-        // 【修复】确保班级目录存在，避免 PathNotFoundException
-        await _ensureClassDir(classId);
-        final filePath = _getClassFilePath(classId);
-        final file = File(filePath);
-
-        // 【修复】缓存缺失时（如被外部清理）先从磁盘装载已有名单，
-        // 避免把空名单写到 use_list.json 覆盖已有学生记录
-        if (!_studentCache.containsKey(classId) && await file.exists()) {
-          try {
-            final diskData =
-                json.decode(await file.readAsString()) as Map<String, dynamic>;
-            final diskStudents = (diskData['students'] as List<dynamic>?)
-                    ?.cast<Map<String, dynamic>>() ??
-                [];
-            if (diskStudents.isNotEmpty) {
-              _studentCache[classId] = diskStudents;
-              AppLogger.log('落盘前恢复班级 $classId 缓存: ${diskStudents.length} 名学生');
-            }
-          } catch (e) {
-            AppLogger.log('落盘前恢复班级 $classId 缓存失败: $e');
-          }
+  /// 单学生在班级之间移动（单事务：旧班删除 + 新班写入）
+  ///
+  /// 旧实现是两次独立写：先从旧班名单删除，再写入新班；
+  /// 第二步失败时学生会同时从两个班消失，且调用方无法感知。
+  Future<bool> moveStudentToClass({
+    required String oldClassId,
+    required String newClassId,
+    required Map<String, dynamic> student,
+  }) async {
+    final studentId = student['id']?.toString() ?? '';
+    if (studentId.isEmpty) return false;
+    try {
+      await AppDatabase.instance.transaction((txn) async {
+        await _classRepo.ensureClass(newClassId, executor: txn);
+        if (oldClassId != newClassId) {
+          await _classRepo.deleteStudent(oldClassId, studentId, executor: txn);
         }
-
-        final students = _studentCache[classId];
-        if (students == null) {
-          // 缓存与磁盘都没有数据：跳过空名单写入，避免覆盖/破坏班级文件
-          AppLogger.log('班级 $classId 无缓存数据且磁盘无名单，跳过空名单写入');
-          continue;
-        }
-
-        // 【修复】读取磁盘上的现有文件，保留 ServerService 管理的字段
-        Map<String, dynamic> existingData = {};
-        if (await file.exists()) {
-          try {
-            final existingContent = await file.readAsString();
-            existingData = json.decode(existingContent) as Map<String, dynamic>;
-          } catch (e) {
-            AppLogger.log('读取班级 $classId 现有文件失败，使用缓存数据: $e');
-          }
-        }
-
-        // 构建 id -> existingStudent 的 Map
-        final existingStudents = (existingData['students'] as List<dynamic>?)
-                ?.cast<Map<String, dynamic>>() ??
-            [];
-        final Map<String, Map<String, dynamic>> existingStudentsMap = {};
-        for (final s in existingStudents) {
-          final id = s['id'] as String?;
-          if (id != null) existingStudentsMap[id] = s;
-        }
-
-        // 合并：缓存数据为主（HttpServerService 管理的字段），保留已有字段
-        final mergedStudents = <Map<String, dynamic>>[];
-        final processedIds = <String>{};
-        for (final s in students) {
-          final studentId = s['id'] as String?;
-          if (studentId == null) continue;
-          processedIds.add(studentId);
-
-          final existing = existingStudentsMap[studentId];
-          if (existing != null) {
-            // 合并：保留 ServerService 管理的字段（last_heartbeat、is_online）
-            final merged = Map<String, dynamic>.from(existing);
-            // 更新 HttpServerService 管理的字段
-            merged['name'] = s['name'];
-            merged['password'] = s['password'];
-            merged['computer_name'] =
-                s['computer_name'] ?? existing['computer_name'];
-            merged['ip'] = s['ip'] ?? existing['ip'];
-            merged['points'] = s['points'] ?? existing['points'];
-            merged['last_login'] = s['last_login'] ?? existing['last_login'];
-            merged['register_time'] =
-                s['register_time'] ?? existing['register_time'];
-            mergedStudents.add(merged);
-          } else {
-            mergedStudents.add(Map<String, dynamic>.from(s));
-          }
-        }
-        // 【修复】保留文件中独有但缓存中没有的学生（防止因缓存不完整而丢失数据）
-        for (final existing in existingStudents) {
-          final studentId = existing['id'] as String?;
-          if (studentId != null && !processedIds.contains(studentId)) {
-            mergedStudents.add(Map<String, dynamic>.from(existing));
-          }
-        }
-
-        final data = {
-          'class_id': classId,
-          'students': mergedStudents,
-          'updated_at': DateTime.now().toIso8601String()
-        };
-        // 安全写入：临时文件 → flush → JSON 校验 → 原子 rename
-        final tempFile = File('$filePath.tmp');
-        try {
-          final jsonString = const JsonEncoder.withIndent('  ').convert(data);
-          await tempFile.writeAsString(jsonString, flush: true);
-          json.decode(await tempFile.readAsString());
-          await tempFile.rename(filePath);
-        } catch (e) {
-          AppLogger.log('刷新班级 $classId 数据失败: $e');
-          try {
-            if (await tempFile.exists()) await tempFile.delete();
-          } catch (_) {}
-          _dirtyClasses.add(classId);
-          continue;
-        }
-      } catch (e) {
-        AppLogger.log('刷新班级 $classId 数据失败: $e');
-        _dirtyClasses.add(classId);
-      }
-    }
-    if (_dirtyClasses.isNotEmpty && _flushRetryCount < _maxFlushRetries) {
-      _flushRetryCount++;
-      _scheduleFlush();
-    } else if (_dirtyClasses.isNotEmpty) {
-      AppLogger.log('警告: 脏数据刷新失败已达上限($_flushRetryCount次)，尝试紧急保存...');
-      for (final classId in _dirtyClasses) {
-        try {
-          final students = _studentCache[classId] ?? [];
-          final data = {
-            'class_id': classId,
-            'students': students,
-            'updated_at': DateTime.now().toIso8601String(),
-            'emergency_save': true
-          };
-          final emergencyFile = File('${_getClassFilePath(classId)}.emergency');
-          // 使用临时文件写入，避免紧急保存本身损坏
-          final tempEmergency = File('${emergencyFile.path}.tmp');
-          tempEmergency.writeAsStringSync(
-              const JsonEncoder.withIndent('  ').convert(data),
-              flush: true);
-          tempEmergency.renameSync(emergencyFile.path);
-          AppLogger.log('紧急保存班级 $classId 数据到: ${emergencyFile.path}');
-        } catch (e) {
-          AppLogger.log('紧急保存失败: $e');
-        }
-      }
-      _dirtyClasses.clear();
-      _flushRetryCount = 0;
+        await _classRepo.upsertStudent(newClassId, student, executor: txn);
+      });
+      await refreshClassFromDisk(oldClassId);
+      await refreshClassFromDisk(newClassId);
+      await _refreshClassIdCache();
+      return true;
+    } catch (e) {
+      AppLogger.log('学生跨班移动失败($oldClassId -> $newClassId): $e');
+      return false;
     }
   }
 
-  Future<void> _flushAllDirty() async {
-    _flushTimer?.cancel();
-    await _flushDirtyClasses();
+  /// 删除某班级的单个学生
+  Future<void> removeStudentFromClass(String classId, String studentId) async {
+    try {
+      await _classRepo.deleteStudent(classId, studentId);
+      final students = loadClassStudents(classId)
+        ..removeWhere((s) => s['id']?.toString() == studentId);
+      _studentCache[classId] = students;
+    } catch (e) {
+      AppLogger.log('删除学生失败($classId/$studentId): $e');
+    }
   }
+
+  /// 刷新班级 ID 缓存（新增/删除班级后调用）
+  Future<void> _refreshClassIdCache() async {
+    try {
+      _classIdCache = await _classRepo.allClassIds();
+    } catch (e) {
+      AppLogger.log('刷新班级列表缓存失败: $e');
+    }
+  }
+
+  /// 兼容旧调用点：写入已即时落库，无需再刷新
+  Future<void> _flushAllDirty() async {}
 
   List<Map<String, dynamic>> loadAllStudents() {
     final allStudents = <Map<String, dynamic>>[];
@@ -1424,7 +1366,8 @@ class HttpServerService {
 
     DateTime lastActiveAt(Map<String, dynamic> s) {
       var latest = DateTime.fromMillisecondsSinceEpoch(0);
-      for (final key in ['last_login', 'last_heartbeat', 'register_time']) {
+      // last_login 已不再落库，按最后心跳与注册时间取较晚者
+      for (final key in ['last_heartbeat', 'register_time']) {
         final parsed = DateTime.tryParse(s[key]?.toString() ?? '');
         if (parsed != null && parsed.isAfter(latest)) latest = parsed;
       }
@@ -1435,43 +1378,50 @@ class HttpServerService {
     return matched.first;
   }
 
-  /// 更新学生积分（统一账本方案）：
-  /// 不再直接改 student['points']——那会被 _syncStudentTotalPoints 的
-  /// 重算覆盖（或反过来把重算结果顶掉），两套账本互相打架。
-  /// 改为：delta 记入「积分调整表.json」（持久化、可重算），
-  /// 然后调用 _syncStudentTotalPoints 统一重算总积分。
-  /// 由此教师端权威积分 = 小测 + 打字 + 手动调整 − 兑换消耗，单一数据源。
-  Future<Map<String, dynamic>?> updateStudentPoints(
-      String studentId, int delta) async {
-    for (final classId in getAllClassIds()) {
-      final students = loadClassStudents(classId);
+  /// 更新学生积分（统一账本方案）。
+  ///
+  /// v050 起积分只认 points_ledger 一张表：手动调整写一行 `source = 'adjust'`
+  /// 的账本记录（`points` 即 delta，可正可负），然后重算 `students.points` 缓存。
+  /// 不再走「整班重写积分调整表.json」那条路径——那条路径会把整张账本表
+  /// 按内存快照重插一遍，容易和并发写入互相覆盖。
+  ///
+  /// [classId] 非空时只在该班级内查找（教师端按当前选择班级操作）。
+  Future<Map<String, dynamic>?> updateStudentPoints(String studentId, int delta,
+      {String? classId}) async {
+    final candidates = <String>[
+      if (classId != null && classId.isNotEmpty) classId,
+      if (_activeClass.isNotEmpty) _activeClass,
+      ...getAllClassIds(),
+    ];
+    final seen = <String>{};
+    for (final candidate in candidates) {
+      if (!seen.add(candidate)) continue;
+      final students = loadClassStudents(candidate);
       final student = students
-          .where((s) => s['id'] == studentId)
+          .where((s) => s['id']?.toString() == studentId)
           .cast<Map<String, dynamic>?>()
           .firstOrNull;
       if (student == null) continue;
 
-      final saved = await _withScoreFileLock(
-          classId, '积分调整表.json', (adjustData) {
-        final records = (adjustData['records'] as List<dynamic>?) ?? [];
-        records.add({
-          'student_id': studentId,
-          'student_name': student['name']?.toString() ?? '',
-          'delta': delta,
-          'date': DateTime.now().toIso8601String(),
-        });
-      });
-      if (!saved) {
-        AppLogger.log('积分调整表写入失败，delta 未生效: $studentId $delta');
+      final saved = await _scoreRepo.insertLedgerRow(
+        candidate,
+        studentId: studentId,
+        studentName: student['name']?.toString() ?? '',
+        points: delta,
+        source: 'adjust',
+        date: DateTime.now(),
+      );
+      if (saved <= 0) {
+        AppLogger.log('积分账本写入失败，delta 未生效: $studentId $delta');
         return null;
       }
 
-      await _syncStudentTotalPoints(classId, studentId);
+      await _syncStudentTotalPoints(candidate, studentId);
 
       final updatedPoints =
-          _studentPointsCache[studentId] ?? _parsePointsValue(student['points']);
+          _cachedPoints(candidate, studentId) ?? _parsePointsValue(student['points']);
       AppLogger.log(
-          '学生 $studentId 积分调整 $delta，重算后总积分=$updatedPoints');
+          '学生 $classId/$studentId 积分调整 $delta，重算后总积分=$updatedPoints');
       return {'points': updatedPoints};
     }
     return null;
@@ -1493,15 +1443,25 @@ class HttpServerService {
     await _loadTypingConfig();
     await _loadPointsExchangeConfig();
     await _loadExamControlState();
+    // 【网页任务】加载按班级配置的任务网址
+    await _loadWebTaskConfig();
     // 【在线升级】加载全局开关配置
     await _loadOnlineUpdateConfig();
-    // 【在线升级】加载学生端版本上报汇总
-    await _loadStudentVersions();
     // 【AI 助手】加载配置 + 初始化历史文件
     await AiAssistantService.instance.init();
 
     // 【修复】启动时预填充 _studentCache，避免登录时找不到已有学生
     await _preloadStudentCache();
+
+    // 【v051】活跃班级不再写死「初一01班」：默认取数据库里第一个真实班级
+    if (_activeClass.isEmpty || !getAllClassIds().contains(_activeClass)) {
+      final classIds = List<String>.from(getAllClassIds())..sort();
+      _activeClass = classIds.isEmpty ? '' : classIds.first;
+      AppLogger.log('活跃班级默认值: ${_activeClass.isEmpty ? "(还没有班级)" : _activeClass}');
+    }
+
+    // 【v050】积分只认 points_ledger：启动时按新口径重建一次账本
+    await _rebuildPointsLedgerOnce();
 
     AppLogger.log('启动 HTTP API 服务器...');
     AppLogger.log('题库目录: $questionBankDir');
@@ -1548,9 +1508,13 @@ class HttpServerService {
               final originalClassId = s['class_id'] as String? ?? _activeClass;
               s['computer_name'] = computerName;
               s['ip'] = ip;
-              s['last_login'] = DateTime.now().toIso8601String();
               // 保存到学生原始班级，而不是 _activeClass
-              await saveStudentToClass(originalClassId, s);
+              final saved = await saveStudentToClass(originalClassId, s);
+              if (!saved) {
+                return jsonResponse(
+                    {'success': false, 'message': '保存学生信息失败，请稍后重试'},
+                    status: 503);
+              }
               return jsonResponse({
                 'success': true,
                 'data': {
@@ -1647,8 +1611,12 @@ class HttpServerService {
           existing['password'] = password;
           existing['computer_name'] = computerName;
           existing['ip'] = ip;
-          existing['last_login'] = DateTime.now().toIso8601String();
-          await saveStudentToClass(classId, existing);
+          final saved = await saveStudentToClass(classId, existing);
+          if (!saved) {
+            return jsonResponse(
+                {'success': false, 'message': '保存学生信息失败，请稍后重试'},
+                status: 503);
+          }
           return jsonResponse({
             'success': true,
             'data': {
@@ -1677,9 +1645,13 @@ class HttpServerService {
           'ip': ip,
           'points': 0,
           'register_time': DateTime.now().toIso8601String(),
-          'last_login': DateTime.now().toIso8601String(),
         };
-        await saveStudentToClass(classId, student);
+        final saved = await saveStudentToClass(classId, student);
+        if (!saved) {
+          return jsonResponse(
+              {'success': false, 'message': '保存学生信息失败，请稍后重试'},
+              status: 503);
+        }
         AppLogger.log('学生注册成功: $name (班级: $classId)');
         return jsonResponse({
           'success': true,
@@ -1794,7 +1766,19 @@ class HttpServerService {
       try {
         final body = await request.readAsString();
         final data = json.decode(body) as Map<String, dynamic>;
-        _activeClass = (data['class_id'] as String?) ?? '初一01班';
+        final requested = data['class_id'] as String? ?? '';
+        final existing = getAllClassIds();
+        String resolved = requested;
+        if (resolved.isEmpty || !existing.contains(resolved)) {
+          // 【v051】班级改成年份命名后，学生端可能还记着旧名字（如「初一01班」），
+          // 不要硬塞一个不存在的班级，回退到第一个真实班级。
+          resolved = existing.isEmpty ? '' : (List<String>.from(existing)..sort()).first;
+        }
+        if (resolved.isEmpty) {
+          return jsonResponse({'success': false, 'error': '还没有班级，请先在教师端创建班级'},
+              status: 200);
+        }
+        _activeClass = resolved;
         // 【热更新】设置活跃班级的同时立即从磁盘载入最新名单，后续登录直接命中新数据
         await refreshClassFromDisk(_activeClass);
         AppLogger.log('设置活跃班级: $_activeClass');
@@ -1810,6 +1794,54 @@ class HttpServerService {
         '/api/student/classes',
         (Request request) =>
             jsonResponse({'success': true, 'classes': getAllClassIds()}));
+
+    // ============ 网页任务（学生端「任务测试」） ============
+
+    // 查询全局网页任务（所有班级共用一份）
+    router.get('/api/web-task', (Request request) {
+      return jsonResponse({
+        'success': true,
+        'data': getWebTask(),
+      });
+    });
+
+    // 保存全局网页任务（url 为空表示清除）
+    router.post('/api/web-task', (Request request) async {
+      try {
+        final body = await request.readAsString();
+        final data = json.decode(body) as Map<String, dynamic>;
+
+        final url = (data['url'] as String? ?? '').trim();
+        final title = (data['title'] as String? ?? '').trim();
+        final enabled = data['enabled'] != false;
+
+        if (url.isNotEmpty && HttpServerService.normalizeWebTaskUrl(url) == null) {
+          return jsonResponse(
+              {'success': false, 'error': '只支持 http / https 网址'},
+              status: 400);
+        }
+
+        final ok = await setWebTask(
+          title: title,
+          url: url,
+          enabled: enabled,
+        );
+        if (!ok) {
+          return jsonResponse(
+              {'success': false, 'error': '网址格式不正确，只支持 http / https'},
+              status: 400);
+        }
+        AppLogger.log('网页任务已保存: 网址=${getWebTask()['url']}, 启用=$enabled');
+        return jsonResponse({
+          'success': true,
+          'data': getWebTask(),
+        });
+      } catch (e) {
+        AppLogger.log('保存网页任务失败: $e');
+        return jsonResponse({'success': false, 'error': '保存失败: $e'},
+            status: 500);
+      }
+    });
 
     // 获取题库列表
     router.get('/api/question-banks', (Request request) async {
@@ -1883,9 +1915,15 @@ class HttpServerService {
         }
         final disabled = data['disabled'] == true;
         if (disabled && !_examEntryDisabled) {
-          // 锁定时清空待收卷请求，避免解锁后立即误收卷
+          // 锁定时清空待收卷请求，避免解锁后立即误收卷（记录日志备查）
+          final cleared = _collectRequests.keys.toList();
           _collectRequests.clear();
-          await _saveCollectRequests();
+          await _logCollectRequests(
+            cleared,
+            classId: _activeClass,
+            action: 'cleared_by_lock',
+            message: '锁定课堂小测，清空待收卷请求',
+          );
         }
         _examEntryDisabled = disabled;
         await _saveExamControlState();
@@ -1937,7 +1975,12 @@ class HttpServerService {
           _collectRequests[id] = now;
         }
         _pruneCollectRequests();
-        await _saveCollectRequests();
+        await _logCollectRequests(
+          targets,
+          classId: classId,
+          action: 'issued',
+          message: '下发收卷指令',
+        );
         AppLogger.log('下发收卷: $classId ${targets.length} 人');
         return jsonResponse({'success': true, 'count': targets.length});
       } catch (e) {
@@ -1969,7 +2012,14 @@ class HttpServerService {
             data is Map ? (data['student_id']?.toString() ?? '') : '';
         if (studentId.isNotEmpty &&
             _collectRequests.remove(studentId) != null) {
-          await _saveCollectRequests();
+          await _logCollectRequests(
+            [studentId],
+            classId: data is Map
+                ? (data['class_id']?.toString() ?? _activeClass)
+                : _activeClass,
+            action: 'acked',
+            message: '学生确认收卷',
+          );
         }
         return jsonResponse({'success': true});
       } catch (e) {
@@ -2262,6 +2312,14 @@ class HttpServerService {
           // 【CR4-04 修复】自动登录只需要身份与班级，绝不能把密码回传给客户端。
           final safeStudent = Map<String, dynamic>.from(foundStudent)
             ..remove('password');
+          // v050：积分只认 points_ledger，登录时按当前班级账本重算一次，
+          // 避免把 students.points 里的历史快照当成本次登录的积分。
+          final studentId = safeStudent['id']?.toString() ?? '';
+          final classId = safeStudent['class_id']?.toString() ?? _activeClass;
+          if (studentId.isNotEmpty && classId.isNotEmpty) {
+            await _syncStudentTotalPoints(classId, studentId);
+            safeStudent['points'] = _storedStudentPoints(classId, studentId);
+          }
           return jsonResponse({'student': safeStudent});
         } else {
           return jsonResponse({'student': null});
@@ -2302,7 +2360,12 @@ class HttpServerService {
               data['computer_name'] ?? existing['computer_name'] ?? '';
           existing['ip'] = data['ip'] ?? existing['ip'] ?? '';
           existing['class_id'] = classId;
-          await saveStudentToClass(classId, existing);
+          final saved = await saveStudentToClass(classId, existing);
+          if (!saved) {
+            return jsonResponse(
+                {'success': false, 'error': '保存学生信息失败，请稍后重试'},
+                status: 503);
+          }
           final safeExisting = Map<String, dynamic>.from(existing)
             ..remove('password');
           AppLogger.log('学生设备信息已更新: $name (班级: $classId)');
@@ -2320,7 +2383,12 @@ class HttpServerService {
           'points': 0,
           'register_time': DateTime.now().toIso8601String(),
         };
-        await saveStudentToClass(classId, student);
+        final savedNew = await saveStudentToClass(classId, student);
+        if (!savedNew) {
+          return jsonResponse(
+              {'success': false, 'error': '保存学生信息失败，请稍后重试'},
+              status: 503);
+        }
         final safeStudent = Map<String, dynamic>.from(student)
           ..remove('password');
         AppLogger.log('学生已注册到班级 $classId: $name');
@@ -2339,12 +2407,14 @@ class HttpServerService {
         final data = json.decode(body) as Map<String, dynamic>;
         final studentId = data['student_id'] as String? ?? '';
         final delta = data['delta'] as int? ?? 0;
+        final classId = data['class_id']?.toString() ?? '';
         if (studentId.isEmpty) {
           return jsonResponse({'success': false, 'error': '缺少student_id'},
               status: 400);
         }
 
-        final result = await updateStudentPoints(studentId, delta);
+        final result = await updateStudentPoints(studentId, delta,
+            classId: classId.isEmpty ? null : classId);
         if (result != null) {
           return jsonResponse({'success': true, 'points': result['points']});
         } else {
@@ -2358,14 +2428,24 @@ class HttpServerService {
     });
 
     // 获取打字文章列表
-    router.get('/api/typing-articles/<type>', (Request request, String type) {
+    //
+    // 注意：TypingArticleService 已改为 SQLite 异步查询，必须 await 后再编码；
+    // 否则 json.encode(Future) 会抛异常，学生端打字页直接拿到 500。
+    router.get('/api/typing-articles/<type>',
+        (Request request, String type) async {
       if (type != 'chinese' && type != 'english') {
         return jsonResponse(
             {'success': false, 'error': '类型无效，支持 chinese 和 english'},
             status: 400);
       }
-      final articles = TypingArticleService.getAllArticles(type);
-      return jsonResponse({'success': true, 'data': articles});
+      try {
+        final articles = await TypingArticleService.getAllArticles(type);
+        return jsonResponse({'success': true, 'data': articles});
+      } catch (e) {
+        AppLogger.log('获取打字文章失败($type): $e');
+        return jsonResponse({'success': false, 'error': '获取文章失败: $e'},
+            status: 500);
+      }
     });
 
     // 获取随机打字文章
@@ -2427,30 +2507,92 @@ class HttpServerService {
             : '${studentId}_exam_${DateTime.now().millisecondsSinceEpoch}';
         final persistedAt = DateTime.now().toIso8601String();
 
-        // 成绩落盘 + 回读核验（同一 submission_id 只记一次）
-        var duplicateExam = false;
-        final examSaved = await _writeAndVerifyRecord(
-            resolvedClassId, '小测成绩表.json', submissionId, (examData) {
-          final records = (examData['records'] as List<dynamic>?) ?? [];
-          final isDuplicate = records.any(
-              (r) => r is Map && r['submission_id']?.toString() == submissionId);
-          if (isDuplicate) {
-            duplicateExam = true;
-            return;
-          }
-          records.add({
-            'submission_id': submissionId,
-            'student_id': studentId,
-            'student_name': studentName,
-            'exam_name': bankName,
-            'score': score,
-            'points': points,
-            'submit_time': persistedAt,
-            'persisted_at': persistedAt,
-          });
-        });
+        final wrongQuestions =
+            questionsDetail.where((q) => q['is_correct'] == false).toList();
+        final wrongCount = wrongQuestions.length;
+        final totalCount = questionsDetail.length;
 
-        if (!examSaved) {
+        // 单事务落盘：logs 幂等流水 + 成绩 + 错题 + 积分明细。
+        //
+        // 旧实现先写 logs、再分三次事务写业务表；第二步失败后学生端
+        // /submission/verify 只查 logs 会误判“已落盘”，导致成绩永久丢失。
+        bool duplicateExam = false;
+        try {
+          final inserted = await AppDatabase.instance.transaction<bool>((txn) async {
+            final logId = await _logRepo.append(
+              category: DbSchema.logCategorySubmission,
+              message: '小测答卷提交',
+              studentId: studentId,
+              classId: resolvedClassId,
+              submissionId: submissionId,
+              detail: {
+                'kind': 'exam',
+                'exam_name': bankName,
+                'score': score,
+                'points': points,
+                'submit_time': persistedAt,
+              },
+              executor: txn,
+            );
+            // 唯一索引冲突时 INSERT OR IGNORE 返回 0，说明是重复提交
+            if (logId == 0) return false;
+
+            await txn.insert(
+              DbSchema.examRecordsTable,
+              ScoreRepository.recordToRow(
+                DbSchema.examRecordsTable,
+                resolvedClassId,
+                {
+                  'student_id': studentId,
+                  'student_name': studentName,
+                  'exam_name': bankName,
+                  'score': score,
+                  'points': points,
+                  'submit_time': persistedAt,
+                },
+              ),
+            );
+
+            await txn.insert(
+              DbSchema.wrongQuestionsTable,
+              ScoreRepository.recordToRow(
+                DbSchema.wrongQuestionsTable,
+                resolvedClassId,
+                {
+                  'student_id': studentId,
+                  'student_name': studentName,
+                  'exam_name': bankName,
+                  'submit_time': persistedAt,
+                  'wrong_questions': wrongQuestions,
+                  'wrong_count': wrongCount,
+                  'total_count': totalCount,
+                },
+              ),
+            );
+
+            if (points > 0) {
+              await txn.insert(
+                DbSchema.pointsLedgerTable,
+                ScoreRepository.recordToRow(
+                  DbSchema.pointsLedgerTable,
+                  resolvedClassId,
+                  {
+                    'student_id': studentId,
+                    'student_name': studentName,
+                    'points': points,
+                    'score': score,
+                    'date': persistedAt,
+                    'source': 'exam',
+                    'exam_name': bankName,
+                  },
+                ),
+              );
+            }
+            return true;
+          });
+          duplicateExam = !inserted;
+        } catch (e) {
+          AppLogger.log('答卷事务写入失败: $e');
           return jsonResponse({
             'success': false,
             'saved': false,
@@ -2460,89 +2602,46 @@ class HttpServerService {
           }, status: 503);
         }
 
-        // 保存错题记录（落盘 + 回读核验，幂等）
-        final wrongQuestions =
-            questionsDetail.where((q) => q['is_correct'] == false).toList();
-        final wrongCount = wrongQuestions.length;
-        final totalCount = questionsDetail.length;
-
-        final wrongSaved = await _writeAndVerifyRecord(
-            resolvedClassId, '错题记录.json', submissionId, (wrongData) {
-          final records = (wrongData['records'] as List<dynamic>?) ?? [];
-          final isDuplicate = records.any(
-              (r) => r is Map && r['submission_id']?.toString() == submissionId);
-          if (isDuplicate) return;
-          records.add({
-            'submission_id': submissionId,
-            'student_id': studentId,
-            'student_name': studentName,
-            'exam_name': bankName,
-            'submit_time': persistedAt,
-            'persisted_at': persistedAt,
-            'wrong_questions': wrongQuestions,
-            'wrong_count': wrongCount,
-            'total_count': totalCount,
-          });
-        });
-        if (!wrongSaved) {
+        if (duplicateExam) {
+          AppLogger.log('答卷重复提交，已幂等忽略: $studentId - $bankName');
+          final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
           return jsonResponse({
-            'success': false,
-            'saved': false,
-            'verified': false,
+            'success': true,
+            'message': '重复提交，已忽略',
+            'saved': true,
+            'verified': true,
+            'duplicate': true,
             'submission_id': submissionId,
-            'error': '错题记录写入失败，请稍后重试'
-          }, status: 503);
+            'record_id': submissionId,
+            'persisted_at': persistedAt,
+            'data': {
+              'score': score,
+              'points': points,
+              'total_points': totalPoints,
+            },
+            'total_points': totalPoints,
+          });
         }
 
-        // 记录积分变动明细（积分增加详细表），落盘 + 回读核验，幂等
-        var pointsSaved = true;
-        if (points > 0) {
-          pointsSaved = await _writeAndVerifyRecord(
-              resolvedClassId, '积分增加详细表.json', submissionId,
-              (pointsData) {
-            final records = (pointsData['records'] as List<dynamic>?) ?? [];
-            final isDuplicate = records.any((r) =>
-                r is Map && r['submission_id']?.toString() == submissionId);
-            if (isDuplicate) return;
-            records.add({
-              'submission_id': submissionId,
-              'student_id': studentId,
-              'student_name': studentName,
-              'points': points,
-              'date': persistedAt,
-              'source': 'exam',
-              'exam_name': bankName,
-              'persisted_at': persistedAt,
-            });
-          });
-          if (!pointsSaved) {
-            return jsonResponse({
-              'success': false,
-              'saved': false,
-              'verified': false,
-              'submission_id': submissionId,
-              'error': '积分记录写入失败，请稍后重试'
-            }, status: 503);
-          }
-        }
+        const examSaved = true;
+        const wrongSaved = true;
+        const pointsSaved = true;
 
         // 即使本次 0 分，也要保证总积分缓存已初始化，避免返回 0 覆盖学生端积分
-        if (points > 0 || !_studentPointsCache.containsKey(studentId)) {
+        if (points > 0 || !_hasCachedPoints(resolvedClassId, studentId)) {
           await _syncStudentTotalPoints(resolvedClassId, studentId);
         }
 
         // 返回教师端权威积分值，供学生端同步
-        final totalPoints = _studentPointsCache[studentId] ??
-            _storedStudentPoints(resolvedClassId, studentId);
+        final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
 
-        AppLogger.log('答卷已保存: $studentName - $bankName - 得分$score'
-            '${duplicateExam ? '（重复提交，已幂等忽略）' : ''}');
+        AppLogger.log('答卷已保存: $studentName - $bankName - 得分$score');
         return jsonResponse({
           'success': true,
           'message': '提交成功',
           'saved': true,
           'verified': true,
-          'duplicate': duplicateExam,
+          'duplicate': false,
           'submission_id': submissionId,
           'record_id': submissionId,
           'persisted_at': persistedAt,
@@ -2613,19 +2712,17 @@ class HttpServerService {
         }
 
         if (points > 0) {
-          // 记录积分变动明细
-          await _withScoreFileLock(resolvedClassId, '积分增加详细表.json',
-              (pointsData) {
-            final records = (pointsData['records'] as List<dynamic>?) ?? [];
-            records.add({
-              'student_id': studentId,
-              'student_name': studentName,
-              'points': points,
-              'date': DateTime.now().toIso8601String(),
-              'source': 'exam',
-              'exam_name': examName,
-            });
-          });
+          // 记录积分变动明细（v050：直接追加账本一行，不再整班重写旧 JSON）
+          await _scoreRepo.insertLedgerRow(
+            resolvedClassId,
+            studentId: studentId,
+            studentName: studentName,
+            points: points,
+            source: 'exam',
+            score: score.toDouble(),
+            examName: examName,
+            date: DateTime.now(),
+          );
           await _syncStudentTotalPoints(resolvedClassId, studentId);
         }
 
@@ -2667,45 +2764,78 @@ class HttpServerService {
               status: 404);
         }
 
-        bool isDuplicate = false;
-
         // 幂等键：旧版客户端未携带时按学生+时间生成，保证记录可被核验
         final submissionId = rawSubmissionId.isNotEmpty
             ? rawSubmissionId
             : '${studentId}_typing_${DateTime.now().millisecondsSinceEpoch}';
         final persistedAt = DateTime.now().toIso8601String();
 
-        // 成绩落盘 + 回读核验（同一 submission_id 只记一次）
-        final typingSaved = await _writeAndVerifyRecord(
-            resolvedClassId, '中英文打字成绩表.json', submissionId,
-            (typingData) {
-          final records = (typingData['records'] as List<dynamic>?) ?? [];
-          // 幂等：按 submission_id 查重，重复提交直接返回现有积分
-          final existing = records.any(
-              (r) => r is Map && r['submission_id']?.toString() == submissionId);
-          if (existing) {
-            isDuplicate = true;
-            return;
-          }
-          records.add({
-            'submission_id': submissionId,
-            'student_id': studentId,
-            'student_name': studentName,
-            'type': type,
-            'score': score,
-            'points': points,
-            'speed': speed,
-            'accuracy': accuracy,
-            'elapsed_seconds': elapsedSeconds,
-            'correct_chars': correctChars,
-            'total_chars': totalChars,
-            'error_count': errorCount,
-            'submit_time': persistedAt,
-            'persisted_at': persistedAt,
-          });
-        });
+        // 单事务落盘：logs 幂等流水 + 打字成绩 + 积分明细（要么全成功，要么全回滚）
+        bool isDuplicate = false;
+        try {
+          final inserted = await AppDatabase.instance.transaction<bool>((txn) async {
+            final logId = await _logRepo.append(
+              category: DbSchema.logCategorySubmission,
+              message: '打字成绩提交',
+              studentId: studentId,
+              classId: resolvedClassId,
+              submissionId: submissionId,
+              detail: {
+                'kind': 'typing',
+                'type': type,
+                'score': score,
+                'points': points,
+                'submit_time': persistedAt,
+              },
+              executor: txn,
+            );
+            if (logId == 0) return false;
 
-        if (!typingSaved) {
+            await txn.insert(
+              DbSchema.typingRecordsTable,
+              ScoreRepository.recordToRow(
+                DbSchema.typingRecordsTable,
+                resolvedClassId,
+                {
+                  'student_id': studentId,
+                  'student_name': studentName,
+                  'type': type,
+                  'score': score,
+                  'points': points,
+                  'speed': speed,
+                  'accuracy': accuracy,
+                  'elapsed_seconds': elapsedSeconds,
+                  'correct_chars': correctChars,
+                  'total_chars': totalChars,
+                  'error_count': errorCount,
+                  'submit_time': persistedAt,
+                },
+              ),
+            );
+
+            if (points > 0) {
+              await txn.insert(
+                DbSchema.pointsLedgerTable,
+                ScoreRepository.recordToRow(
+                  DbSchema.pointsLedgerTable,
+                  resolvedClassId,
+                  {
+                    'student_id': studentId,
+                    'student_name': studentName,
+                    'points': points,
+                    'score': score,
+                    'date': persistedAt,
+                    'source': 'typing',
+                    'type': type,
+                  },
+                ),
+              );
+            }
+            return true;
+          });
+          isDuplicate = !inserted;
+        } catch (e) {
+          AppLogger.log('打字成绩事务写入失败: $e');
           return jsonResponse({
             'success': false,
             'saved': false,
@@ -2715,55 +2845,37 @@ class HttpServerService {
           }, status: 503);
         }
 
-        if (points > 0 && !isDuplicate) {
-          // 记录积分变动明细（积分增加详细表），落盘 + 回读核验
-          final pointsSaved = await _writeAndVerifyRecord(
-              resolvedClassId, '积分增加详细表.json', submissionId,
-              (pointsData) {
-            final records = (pointsData['records'] as List<dynamic>?) ?? [];
-            final existing = records.any((r) =>
-                r is Map && r['submission_id']?.toString() == submissionId);
-            if (existing) return;
-            records.add({
-              'submission_id': submissionId,
-              'student_id': studentId,
-              'student_name': studentName,
-              'points': points,
-              'date': persistedAt,
-              'source': 'typing',
-              'type': type,
-              'persisted_at': persistedAt,
-            });
+        if (isDuplicate) {
+          final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
+          AppLogger.log('打字成绩重复提交，已幂等忽略: $studentId');
+          return jsonResponse({
+            'success': true,
+            'saved': true,
+            'verified': true,
+            'duplicate': true,
+            'submission_id': submissionId,
+            'record_id': submissionId,
+            'persisted_at': persistedAt,
+            'files': {'成绩': true, '积分': true},
+            'total_points': totalPoints,
           });
-          if (!pointsSaved) {
-            return jsonResponse({
-              'success': false,
-              'saved': false,
-              'verified': false,
-              'submission_id': submissionId,
-              'error': '积分记录写入失败，请稍后重试'
-            }, status: 503);
-          }
         }
 
-        // 0 分或重复提交时同样要保证缓存已初始化，否则会返回 0 把学生端积分清空
-        if ((points > 0 && !isDuplicate) ||
-            !_studentPointsCache.containsKey(studentId)) {
+        // 0 分时同样要保证缓存已初始化，否则会返回 0 把学生端积分清空
+        if (points > 0 || !_hasCachedPoints(resolvedClassId, studentId)) {
           await _syncStudentTotalPoints(resolvedClassId, studentId);
         }
 
         // 返回教师端权威积分值，供学生端同步
-        final totalPoints = _studentPointsCache[studentId] ??
-            _storedStudentPoints(resolvedClassId, studentId);
+        final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
 
         final typeName = type == 'chinese' ? '中文打字' : '英文打字';
-        AppLogger.log('打字成绩已保存: $studentName - $typeName - 得分$score'
-            '${isDuplicate ? '（重复提交，已幂等忽略）' : ''}');
+        AppLogger.log('打字成绩已保存: $studentName - $typeName - 得分$score');
         return jsonResponse({
           'success': true,
           'saved': true,
           'verified': true,
-          'duplicate': isDuplicate,
+          'duplicate': false,
           'submission_id': submissionId,
           'record_id': submissionId,
           'persisted_at': persistedAt,
@@ -2776,6 +2888,151 @@ class HttpServerService {
       }
     });
 
+    // 网页任务成绩回传：任务网页用 fetch/XHR 把成绩 POST 回来。
+    // 与打字成绩不同，这里的调用方是浏览器里的网页脚本（跨域），
+    // 所以除 JSON 外同时支持表单编码，并统一走 _corsHeaders 放行预检。
+    router.post('/api/score/web', (Request request) async {
+      try {
+        final data = await _readWebTaskScoreBody(request);
+        final rawSubmissionId = data['submission_id']?.toString().trim() ?? '';
+        final studentId = data['student_id']?.toString().trim() ?? '';
+        final studentName = data['student_name']?.toString() ?? '';
+        final classId = data['class_id']?.toString() ?? '';
+        final taskName = data['task_name']?.toString().trim() ?? '';
+        final score = _asDouble(data['score']);
+        final maxScore = _asDouble(data['max_score']);
+        final points = _asDouble(data['points']).toInt();
+        final durationSeconds = _asDouble(data['duration_seconds']).toInt();
+
+        if (studentId.isEmpty) {
+          return jsonResponse({'success': false, 'error': '缺少student_id'},
+              status: 400);
+        }
+
+        final resolvedClassId =
+            classId.isNotEmpty ? classId : _findClassByStudentId(studentId);
+        if (resolvedClassId == null) {
+          return jsonResponse({'success': false, 'error': '找不到学生班级'},
+              status: 404);
+        }
+
+        final submissionId = rawSubmissionId.isNotEmpty
+            ? rawSubmissionId
+            : '${studentId}_web_${DateTime.now().millisecondsSinceEpoch}';
+        final persistedAt = DateTime.now().toIso8601String();
+
+        bool isDuplicate = false;
+        try {
+          final inserted =
+              await AppDatabase.instance.transaction<bool>((txn) async {
+            final logId = await _logRepo.append(
+              category: DbSchema.logCategorySubmission,
+              message: '网页任务成绩提交',
+              studentId: studentId,
+              classId: resolvedClassId,
+              submissionId: submissionId,
+              detail: {
+                'kind': 'web',
+                'task_name': taskName,
+                'score': score,
+                'max_score': maxScore,
+                'points': points,
+                'submit_time': persistedAt,
+              },
+              executor: txn,
+            );
+            if (logId == 0) return false;
+
+            await txn.insert(
+              DbSchema.webTaskRecordsTable,
+              ScoreRepository.recordToRow(
+                DbSchema.webTaskRecordsTable,
+                resolvedClassId,
+                {
+                  'student_id': studentId,
+                  'student_name': studentName,
+                  'task_name': taskName,
+                  'score': score,
+                  'max_score': maxScore,
+                  'points': points,
+                  'duration_seconds': durationSeconds,
+                  'submit_time': persistedAt,
+                },
+              ),
+            );
+
+            if (points > 0) {
+              await txn.insert(
+                DbSchema.pointsLedgerTable,
+                ScoreRepository.recordToRow(
+                  DbSchema.pointsLedgerTable,
+                  resolvedClassId,
+                  {
+                    'student_id': studentId,
+                    'student_name': studentName,
+                    'points': points,
+                    'score': score,
+                    'date': persistedAt,
+                    'source': 'web_task',
+                    'type': 'web',
+                    'exam_name': taskName,
+                  },
+                ),
+              );
+            }
+            return true;
+          });
+          isDuplicate = !inserted;
+        } catch (e) {
+          AppLogger.log('网页任务成绩事务写入失败: $e');
+          return jsonResponse({
+            'success': false,
+            'saved': false,
+            'verified': false,
+            'submission_id': submissionId,
+            'error': '网页成绩写入失败，请稍后重试'
+          }, status: 503);
+        }
+
+        if (isDuplicate) {
+          final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
+          AppLogger.log('网页任务成绩重复提交，已幂等忽略: $studentId');
+          return jsonResponse({
+            'success': true,
+            'saved': true,
+            'verified': true,
+            'duplicate': true,
+            'submission_id': submissionId,
+            'record_id': submissionId,
+            'persisted_at': persistedAt,
+            'total_points': totalPoints,
+          });
+        }
+
+        if (points > 0 || !_hasCachedPoints(resolvedClassId, studentId)) {
+          await _syncStudentTotalPoints(resolvedClassId, studentId);
+        }
+
+        final totalPoints = _storedStudentPoints(resolvedClassId, studentId);
+
+        AppLogger.log(
+            '网页任务成绩已保存: $studentName - $taskName - 得分$score/$maxScore');
+        return jsonResponse({
+          'success': true,
+          'saved': true,
+          'verified': true,
+          'duplicate': false,
+          'submission_id': submissionId,
+          'record_id': submissionId,
+          'persisted_at': persistedAt,
+          'total_points': totalPoints,
+        });
+      } catch (e) {
+        return jsonResponse({'success': false, 'error': '保存网页成绩失败: $e'},
+            status: 500);
+      }
+    });
+
     // 提交状态核验：客户端超时/断网后查询记录是否已落盘，
     // 命中即视为提交成功，避免"已落盘却重放"造成重复计分。
     router.post('/api/submission/verify', (Request request) async {
@@ -2783,7 +3040,6 @@ class HttpServerService {
         final body = await request.readAsString();
         final data = json.decode(body) as Map<String, dynamic>;
         final submissionId = data['submission_id']?.toString().trim() ?? '';
-        final kind = data['kind']?.toString() ?? '';
         final studentId = data['student_id']?.toString() ?? '';
         final classId = data['class_id']?.toString() ?? '';
 
@@ -2802,41 +3058,33 @@ class HttpServerService {
           });
         }
 
-        final List<String> fileNames;
-        if (kind == 'typing') {
-          fileNames = const ['中英文打字成绩表.json'];
-        } else if (kind == 'exam') {
-          fileNames = const ['小测成绩表.json'];
-        } else {
-          fileNames = const ['小测成绩表.json', '中英文打字成绩表.json'];
+        // 提交幂等键统一登记在 logs 表（成绩表已不保存 submission_id）
+        final entry = await _logRepo.findSubmission(resolvedClassId, submissionId);
+        if (entry == null) {
+          return jsonResponse({
+            'success': true,
+            'found': false,
+            'submission_id': submissionId,
+          });
         }
 
-        for (final fileName in fileNames) {
-          final fileData = await _readScoreFileAsync(resolvedClassId, fileName);
-          final records = (fileData['records'] as List<dynamic>?) ?? <dynamic>[];
-          for (final r in records) {
-            if (r is! Map) continue;
-            if (r['submission_id']?.toString() != submissionId) continue;
-            return jsonResponse({
-              'success': true,
-              'found': true,
-              'submission_id': submissionId,
-              'record_id': submissionId,
-              'persisted_at': r['persisted_at']?.toString() ?? '',
-              'score': (r['score'] as num?)?.toInt() ?? 0,
-              'points': (r['points'] as num?)?.toInt() ?? 0,
-              'total_points': studentId.isEmpty
-                  ? 0
-                  : (_studentPointsCache[studentId] ??
-                      _storedStudentPoints(resolvedClassId, studentId)),
-            });
-          }
+        final detail = entry['detail'];
+        int asInt(Object? value) {
+          if (value is num) return value.toInt();
+          return int.tryParse(value?.toString() ?? '') ?? 0;
         }
 
         return jsonResponse({
           'success': true,
-          'found': false,
+          'found': true,
           'submission_id': submissionId,
+          'record_id': submissionId,
+          'persisted_at': entry['created_at']?.toString() ?? '',
+          'score': detail is Map ? asInt(detail['score']) : 0,
+          'points': detail is Map ? asInt(detail['points']) : 0,
+          'total_points': studentId.isEmpty
+              ? 0
+              : _storedStudentPoints(resolvedClassId, studentId),
         });
       } catch (e) {
         return jsonResponse({'success': false, 'error': '核验提交状态失败: $e'},
@@ -2865,30 +3113,24 @@ class HttpServerService {
               status: 404);
         }
 
-        final pointsSaved = await _withScoreFileLock(
-            resolvedClassId, '积分增加详细表.json', (pointsData) {
-          final records = (pointsData['records'] as List<dynamic>?) ?? [];
-          final today = DateTime.now().toString().substring(0, 10);
-          final existingIndex = records.indexWhere(
-              (r) => r['student_id'] == studentId && r['date'] == today);
-          if (existingIndex != -1) {
-            final existing = records[existingIndex] as Map<String, dynamic>;
-            existing['points'] = (existing['points'] as int? ?? 0) + points;
-          } else {
-            records.add({
-              'student_id': studentId,
-              'student_name': studentName,
-              'points': points,
-              'date': today
-            });
-          }
-        });
+        // v050：直接追加账本一行（source='legacy'，每行独立累加），
+        // 不再整班重写「积分增加详细表」——那条路径会按内存快照重插整张表。
+        final pointsSaved = await _scoreRepo.insertLedgerRow(
+              resolvedClassId,
+              studentId: studentId,
+              studentName: studentName,
+              points: points,
+              source: 'legacy',
+              date: DateTime.now(),
+            ) >
+            0;
 
         if (!pointsSaved) {
           return jsonResponse({'success': false, 'error': '积分记录写入失败，请稍后重试'},
               status: 503);
         }
 
+        await _syncStudentTotalPoints(resolvedClassId, studentId);
         AppLogger.log('积分变动已保存: $studentName +$points');
         return jsonResponse({'success': true});
       } catch (e) {
@@ -2915,6 +3157,9 @@ class HttpServerService {
             await _readScoreFileAsync(decodedClassId, '错题记录.json');
         final adjustData =
             await _readScoreFileAsync(decodedClassId, '积分调整表.json');
+        // 网页任务成绩（v3 新增表，没有对应的旧 JSON 文件，直接查表）
+        final webTaskRecords =
+            await _scoreRepo.recordsOf(decodedClassId, DbSchema.webTaskRecordsTable);
 
         // 仅返回本班学生的兑换记录，供学生端积分图表扣除消耗
         final classStudentIds = loadClassStudents(decodedClassId)
@@ -2938,6 +3183,7 @@ class HttpServerService {
           'exchange_records': exchangeRecords,
           'detail_records': detailData['records'] ?? [],
           'wrong_questions': wrongData['records'] ?? [],
+          'web_task_records': webTaskRecords,
         });
       } catch (e) {
         return jsonResponse({'success': false, 'error': '获取成绩汇总失败: $e'},
@@ -2969,16 +3215,11 @@ class HttpServerService {
       }
     });
 
-    // 获取课表
+    // 获取课表（SQLite config_kv）
     router.get('/api/schedule', (Request request) async {
       try {
-        final scheduleFile = File(
-            path.join(_projectRoot, 'information', 'manage', 'schedule.json'));
-        if (await scheduleFile.exists()) {
-          final content = json.decode(await scheduleFile.readAsString());
-          return jsonResponse({'success': true, 'data': content});
-        }
-        return jsonResponse({'success': true, 'data': null});
+        final content = await _configRepo.read(DbSchema.configSchedule);
+        return jsonResponse({'success': true, 'data': content});
       } catch (e) {
         return jsonResponse({'success': false, 'error': '获取课表失败: $e'},
             status: 500);
@@ -2990,38 +3231,10 @@ class HttpServerService {
       try {
         final body = await request.readAsString();
         final data = json.decode(body) as Map<String, dynamic>;
-        final scheduleDir =
-            Directory(path.join(_projectRoot, 'information', 'manage'));
-        if (!scheduleDir.existsSync()) scheduleDir.createSync(recursive: true);
-
-        final scheduleFile = File(path.join(scheduleDir.path, 'schedule.json'));
-        final tempFile = File('${scheduleFile.path}.tmp');
-
-        try {
-          // 1. 写入临时文件并 flush
-          final jsonString = const JsonEncoder.withIndent('  ').convert(data);
-          await tempFile.writeAsString(jsonString, flush: true);
-
-          // 2. 验证 JSON 格式
-          json.decode(await tempFile.readAsString());
-
-          // 3. 原子替换
-          if (await scheduleFile.exists()) {
-            await scheduleFile.delete();
-          }
-          await tempFile.rename(scheduleFile.path);
-
-          return jsonResponse({'success': true});
-        } catch (e) {
-          // 清理临时文件
-          try {
-            if (await tempFile.exists()) {
-              await tempFile.delete();
-            }
-          } catch (_) {}
-          return jsonResponse({'success': false, 'error': '保存课表失败: $e'},
-              status: 503);
-        }
+        final ok = await _configRepo.write(DbSchema.configSchedule, data);
+        if (ok) return jsonResponse({'success': true});
+        return jsonResponse({'success': false, 'error': '保存课表失败'},
+            status: 503);
       } catch (e) {
         return jsonResponse({'success': false, 'error': '保存课表失败: $e'},
             status: 500);
@@ -3062,168 +3275,105 @@ class HttpServerService {
 
     // 学生兑换商品
     router.post('/api/points-exchange/redeem', (Request request) async {
-      return _withPointsExchangeLock(() async {
-        try {
-          final body = await request.readAsString();
-          final data = json.decode(body) as Map<String, dynamic>;
-          final studentId = data['student_id'] as String? ?? '';
-          final studentName = data['student_name'] as String? ?? '';
-          final itemId = data['item_id'] as int? ?? 0;
+      try {
+        final body = await request.readAsString();
+        final data = json.decode(body) as Map<String, dynamic>;
+        final studentId = data['student_id']?.toString() ?? '';
+        final studentName = data['student_name']?.toString() ?? '';
+        final rawItemId = data['item_id'];
+        final itemId = rawItemId is num
+            ? rawItemId.toInt()
+            : int.tryParse(rawItemId?.toString() ?? '') ?? 0;
 
-          if (studentId.isEmpty) {
-            return jsonResponse({'success': false, 'error': '缺少student_id'},
-                status: 400);
-          }
-          if (itemId == 0) {
-            return jsonResponse({'success': false, 'error': '缺少item_id'},
-                status: 400);
-          }
-
-          // 查找兑换商品
-          final items = (pointsExchangeConfig['items'] as List<dynamic>? ?? []);
-          final itemIndex = items.indexWhere((i) => i['id'] == itemId);
-          if (itemIndex == -1) {
-            return jsonResponse({'success': false, 'error': '商品不存在'},
-                status: 404);
-          }
-
-          final item = items[itemIndex] as Map<String, dynamic>;
-
-          // 检查商品是否启用
-          if (item['enabled'] != true) {
-            return jsonResponse({'success': false, 'error': '该商品已下架'});
-          }
-
-          // 检查库存
-          final stock = item['stock'] as int? ?? -1;
-          if (stock != -1 && stock <= 0) {
-            return jsonResponse({'success': false, 'error': '商品库存不足'});
-          }
-
-          final pointsCost = item['points_cost'] as int? ?? 0;
-
-          // 查找学生并检查积分
-          String? studentClassId;
-          Map<String, dynamic>? studentData;
-          for (final classId in getAllClassIds()) {
-            final students = loadClassStudents(classId);
-            for (final s in students) {
-              if (s['id'] == studentId) {
-                studentClassId = classId;
-                studentData = s;
-                break;
-              }
-            }
-            if (studentData != null) break;
-          }
-
-          if (studentData == null || studentClassId == null) {
-            return jsonResponse({'success': false, 'error': '学生不存在'},
-                status: 404);
-          }
-
-          final currentPoints = studentData['points'] as int? ?? 0;
-          if (currentPoints < pointsCost) {
-            return jsonResponse({
-              'success': false,
-              'error': '积分不足，需要 $pointsCost 积分，当前 $currentPoints 积分'
-            });
-          }
-
-          // 在配置持久化失败时回滚内存中的积分、库存和兑换记录。
-          final previousStudentPoints = currentPoints;
-          final previousStock = stock;
-          final previousRecordsLength =
-              (pointsExchangeConfig['exchange_records'] as List<dynamic>? ?? [])
-                  .length;
-
-          // 扣减学生积分
-          studentData['points'] = currentPoints - pointsCost;
-          _studentCache[studentClassId] = loadClassStudents(studentClassId);
-          final students = _studentCache[studentClassId]!;
-          final sIndex = students.indexWhere((s) => s['id'] == studentId);
-          if (sIndex != -1) {
-            students[sIndex]['points'] = currentPoints - pointsCost;
-          }
-          _dirtyClasses.add(studentClassId);
-
-          // 扣减库存
-          if (stock != -1) {
-            item['stock'] = stock - 1;
-          }
-
-          // 写入兑换记录
-          final records =
-              (pointsExchangeConfig['exchange_records'] as List<dynamic>? ??
-                  []);
-          records.add({
-            'student_id': studentId,
-            'student_name': studentName,
-            'item_id': itemId,
-            'item_name': item['name'] ?? '',
-            'points_cost': pointsCost,
-            'exchange_time': DateTime.now().toIso8601String(),
-          });
-          pointsExchangeConfig['exchange_records'] = records;
-
-          // P1：先保存积分兑换配置
-          if (!await _savePointsExchangeConfig()) {
-            studentData['points'] = previousStudentPoints;
-            if (sIndex != -1) {
-              students[sIndex]['points'] = previousStudentPoints;
-            }
-            if (previousStock != -1) item['stock'] = previousStock;
-            if (records.length > previousRecordsLength) {
-              records.removeRange(previousRecordsLength, records.length);
-            }
-            pointsExchangeConfig['exchange_records'] = records;
-            _dirtyClasses.remove(studentClassId);
-            return jsonResponse({'success': false, 'error': '兑换记录保存失败，请重试'},
-                status: 503);
-          }
-
-          // P2：立即刷新班级学生文件（不等 500ms）
-          try {
-            await _flushDirtyClasses();
-          } catch (flushError) {
-            // 班级学生文件写入失败：回滚积分配置和内存状态
-            AppLogger.log('警告: 班级学生文件写入失败，回滚兑换操作: $flushError');
-            studentData['points'] = previousStudentPoints;
-            if (sIndex != -1) {
-              students[sIndex]['points'] = previousStudentPoints;
-            }
-            if (previousStock != -1) item['stock'] = previousStock;
-            if (records.length > previousRecordsLength) {
-              records.removeRange(previousRecordsLength, records.length);
-            }
-            pointsExchangeConfig['exchange_records'] = records;
-            // 重新保存配置回滚
-            try {
-              await _savePointsExchangeConfig();
-            } catch (e) {
-              AppLogger.log('回滚兑换配置失败: $e');
-            }
-            return jsonResponse(
-                {'success': false, 'error': '学生数据更新失败，兑换已回滚，请重试'},
-                status: 503);
-          }
-
-          // 更新积分缓存
-          _studentPointsCache[studentId] = currentPoints - pointsCost;
-
-          AppLogger.log('学生 $studentName 兑换商品 ${item['name']}，消耗 $pointsCost 积分');
-          return jsonResponse({
-            'success': true,
-            'message': '兑换成功',
-            'points': currentPoints - pointsCost,
-            'item_name': item['name'] ?? '',
-            'points_cost': pointsCost,
-          });
-        } catch (e) {
-          return jsonResponse({'success': false, 'error': '兑换失败: $e'},
-              status: 500);
+        if (studentId.isEmpty) {
+          return jsonResponse({'success': false, 'error': '缺少student_id'},
+              status: 400);
         }
-      });
+        if (itemId == 0) {
+          return jsonResponse({'success': false, 'error': '缺少item_id'},
+              status: 400);
+        }
+
+        // 商品信息（用于日志与响应）
+        final items = await _exchangeRepo.items();
+        Map<String, dynamic>? item;
+        for (final i in items) {
+          if (i['id'] == itemId) {
+            item = i;
+            break;
+          }
+        }
+        if (item == null) {
+          return jsonResponse({'success': false, 'error': '商品不存在'},
+              status: 404);
+        }
+
+        // 查找学生所在班级
+        String? studentClassId;
+        Map<String, dynamic>? studentData;
+        for (final classId in getAllClassIds()) {
+          final students = await loadClassStudentsAsync(classId);
+          for (final s in students) {
+            if (s['id']?.toString() == studentId) {
+              studentClassId = classId;
+              studentData = s;
+              break;
+            }
+          }
+          if (studentData != null) break;
+        }
+        if (studentData == null || studentClassId == null) {
+          return jsonResponse({'success': false, 'error': '学生不存在'},
+              status: 404);
+        }
+
+        // 权威积分：只读 points_ledger 一张账本（兑换消耗本身也是账本里的负数行，
+        // 所以不能再额外减一次 exchangeCost）。
+        final currentPoints =
+            await _scoreRepo.studentTotalPoints(studentClassId, studentId);
+        final pointsCost = (item['points_cost'] as num?)?.toInt() ?? 0;
+        if (currentPoints < pointsCost) {
+          return jsonResponse({
+            'success': false,
+            'error': '积分不足，需要 $pointsCost 积分，当前 $currentPoints 积分'
+          });
+        }
+
+        // 单事务兑换：校验 → 扣库存 → 写记录 → 回写学生积分
+        final error = await _exchangeRepo.redeem(
+          classId: studentClassId,
+          studentId: studentId,
+          studentName: studentName.isNotEmpty
+              ? studentName
+              : (studentData['name']?.toString() ?? ''),
+          itemId: itemId,
+          remainingPoints: currentPoints,
+          exchangeTime: DateTime.now(),
+        );
+        if (error != null) {
+          return jsonResponse({'success': false, 'error': error});
+        }
+
+        // 同步内存缓存与兑换配置快照
+        final newPoints = currentPoints - pointsCost;
+        _setCachedPoints(studentClassId, studentId, newPoints);
+        studentData['points'] = newPoints;
+        _studentCache[studentClassId] = await loadClassStudentsAsync(studentClassId);
+        await _loadPointsExchangeConfig();
+
+        AppLogger.log(
+            '学生 $studentName 兑换商品 ${item['name']}，消耗 $pointsCost 积分');
+        return jsonResponse({
+          'success': true,
+          'message': '兑换成功',
+          'points': newPoints,
+          'item_name': item['name'] ?? '',
+          'points_cost': pointsCost,
+        });
+      } catch (e) {
+        return jsonResponse({'success': false, 'error': '兑换失败: $e'},
+            status: 500);
+      }
     });
 
     // 获取兑换记录
@@ -3363,6 +3513,35 @@ class HttpServerService {
         // 防止反向代理缓冲，保证逐块下发
         'X-Accel-Buffering': 'no',
       });
+    });
+
+    /// 教师端 AI 使用统计（「统计 → AI 助手」Tab）
+    ///
+    /// 参数：`class_id`（可选，空表示全部班级）、`days`（7 / 30 / 90，0 表示全部）
+    router.get('/api/ai/stats', (Request request) async {
+      try {
+        final classId = request.url.queryParameters['class_id'] ?? '';
+        final daysStr = request.url.queryParameters['days'] ?? '7';
+        final parsedDays = int.tryParse(daysStr) ?? 7;
+        final days = parsedDays < 0 ? 0 : parsedDays;
+        final start = request.url.queryParameters['start'] ?? '';
+        final end = request.url.queryParameters['end'] ?? '';
+
+        final stats = await AiAssistantService.instance.loadStatistics(
+          classId: classId,
+          days: days,
+          start: start,
+          end: end,
+        );
+        return jsonResponse({
+          'success': true,
+          ...stats,
+        });
+      } catch (e) {
+        AppLogger.log('AI 统计接口异常: $e');
+        return jsonResponse({'success': false, 'error': '读取 AI 统计失败: $e'},
+            status: 500);
+      }
     });
 
     /// 学生端读取自己的历史对话（可按 session_id 过滤）
@@ -3672,10 +3851,6 @@ class HttpServerService {
   }
 
   Future<void> stopServer() async {
-    _flushTimer?.cancel();
-    _flushTimer = null;
-    _circuitBreakerTimer?.cancel();
-    _circuitBreakerTimer = null;
     if (_server != null) {
       await _flushAllDirty();
       await _server!.close(force: true);
@@ -3685,10 +3860,6 @@ class HttpServerService {
   }
 
   Future<void> dispose() async {
-    _flushTimer?.cancel();
-    _flushTimer = null;
-    _circuitBreakerTimer?.cancel();
-    _circuitBreakerTimer = null;
     if (_server != null) {
       try {
         await _server!.close(force: true);
@@ -3704,8 +3875,6 @@ class HttpServerService {
     _studentCache.clear();
     _studentPointsCache.clear();
     _todayPointsCache.clear();
-    _dirtyClasses.clear();
-    _scoreFileLocks.clear();
     AppLogger.log('HttpServerService 已释放');
   }
 
@@ -3719,8 +3888,10 @@ class HttpServerService {
   void setActiveClass(String className) {
     _activeClass = className;
     AppLogger.log('活跃班级已设置: $className');
-    // 【热更新】切换/同步活跃班级时，立即从磁盘载入最新名单（异步，不阻塞调用方）
-    unawaited(refreshClassFromDisk(className));
+    // 【热更新】切换/同步活跃班级时，立即从磁盘载入最新名单（异步，不阻塞调用方）；
+    // 随后按该班账本整体刷新一次积分，保证教师端显示的就是「当前班级」的积分。
+    unawaited(refreshClassFromDisk(className)
+        .then((_) => resyncClassPoints(className)));
   }
 
   /// 从题库文件读取考试时间限制
@@ -3757,40 +3928,134 @@ class HttpServerService {
     }
   }
 
-  /// 【性能优化】启动时只预加载"同步后的活跃班级"，不再一次性加载全部班级学生。
-  /// 其余班级走"缓存未命中→按需读磁盘"路径（loadClassStudents/Async 已支持）。
-  /// 依然扫描全部班级文件初始化学生ID自增计数器（只解析、不入缓存）。
-  Future<void> _preloadStudentCache() async {
+  /// 一次性重建积分账本（v050）。
+  ///
+  /// 背景：v050 之前「积分」有 4 份互不一致的实现（exam_records 按考试去重、
+  /// typing_records 全累加、web_task_records 按任务去重、points_adjustments 累加、
+  /// points_exchange_records 由调用方另外扣减），再加上学生端自己又算一遍，
+  /// 同一名学生会出现多个不同数字。
+  ///
+  /// v050 起只认 points_ledger 一张账本，所以这里把历史成绩按新口径回填一次：
+  ///   - 小测：每个 (班级, 学生, 考试) 只留最高分那一行；
+  ///   - 打字：每个 (班级, 学生, type) 只留最高分那一行；
+  ///   - 网页任务：每个 (班级, 学生, 任务名) 只留最高分那一行；
+  ///   - 手动调整：逐行回填 `points = delta`；
+  ///   - 兑换：逐行回填 `points = -points_cost`（兑换从此进账本，不再单独扣减）。
+  ///
+  /// 幂等：成功后写 [DbSchema.metaPointsLedgerRebuiltAt]，之后启动直接跳过。
+  Future<void> _rebuildPointsLedgerOnce() async {
     try {
-      if (_activeClass.isNotEmpty) {
-        final file = File(_getClassFilePath(_activeClass));
-        if (await file.exists()) {
-          final content = await file.readAsString();
-          final data = json.decode(content) as Map<String, dynamic>;
-          final students = (data['students'] as List<dynamic>?)
-                  ?.cast<Map<String, dynamic>>() ??
-              [];
-          _studentCache[_activeClass] = students;
-          AppLogger.log('已预加载活跃班级 $_activeClass：${students.length} 名学生');
-        }
+      final done = await AppDatabase.instance
+          .readMeta(DbSchema.metaPointsLedgerRebuiltAt);
+      if (done != null && done.isNotEmpty) return;
+
+      final db = AppDatabase.instance.db;
+
+      await db.transaction((txn) async {
+        // 只清掉由成绩表派生出的来源；未知来源（旧 /api/score/points 写进来的
+        // source='' 行）原样保留，避免抹掉无法复现的历史。
+        await txn.delete(
+          DbSchema.pointsLedgerTable,
+          where: "source IN ('exam', 'typing', 'web_task', 'adjust', 'exchange')",
+        );
+
+        await txn.rawInsert('''
+INSERT INTO ${DbSchema.pointsLedgerTable}
+  (class_id, student_id, student_name, points, score, source, type, exam_name, date)
+SELECT class_id, student_id, student_name, points, score, 'exam', NULL, exam_name, submit_time
+FROM (
+  SELECT *, ROW_NUMBER() OVER (
+    PARTITION BY class_id, student_id, exam_name ORDER BY score DESC, id ASC
+  ) AS rn
+  FROM ${DbSchema.examRecordsTable}
+  WHERE points > 0
+) WHERE rn = 1
+''');
+
+        await txn.rawInsert('''
+INSERT INTO ${DbSchema.pointsLedgerTable}
+  (class_id, student_id, student_name, points, score, source, type, exam_name, date)
+SELECT class_id, student_id, student_name, points, score, 'typing', type, NULL, submit_time
+FROM (
+  SELECT *, ROW_NUMBER() OVER (
+    PARTITION BY class_id, student_id, type ORDER BY score DESC, id ASC
+  ) AS rn
+  FROM ${DbSchema.typingRecordsTable}
+  WHERE points > 0
+) WHERE rn = 1
+''');
+
+        await txn.rawInsert('''
+INSERT INTO ${DbSchema.pointsLedgerTable}
+  (class_id, student_id, student_name, points, score, source, type, exam_name, date)
+SELECT class_id, student_id, student_name, points, score, 'web_task', 'web', task_name, submit_time
+FROM (
+  SELECT *, ROW_NUMBER() OVER (
+    PARTITION BY class_id, student_id,
+      CASE WHEN task_name IS NULL OR task_name = '' THEN '#row-' || id ELSE task_name END
+    ORDER BY score DESC, id ASC
+  ) AS rn
+  FROM ${DbSchema.webTaskRecordsTable}
+  WHERE points > 0
+) WHERE rn = 1
+''');
+
+        await txn.rawInsert('''
+INSERT INTO ${DbSchema.pointsLedgerTable}
+  (class_id, student_id, student_name, points, score, source, type, exam_name, date)
+SELECT class_id, student_id, student_name, delta, 0, 'adjust', 'adjust', NULL, date
+FROM ${DbSchema.pointsAdjustmentsTable}
+WHERE class_id <> ''
+''');
+
+        // 兑换记录历史上没有 class_id，先按学生回填，再据此记账本。
+        await txn.rawInsert('''
+UPDATE ${DbSchema.exchangeRecordsTable}
+SET class_id = COALESCE((
+  SELECT class_id FROM ${DbSchema.studentsTable}
+  WHERE ${DbSchema.studentsTable}.id = ${DbSchema.exchangeRecordsTable}.student_id
+  LIMIT 1
+), '')
+WHERE class_id = ''
+''');
+
+        await txn.rawInsert('''
+INSERT INTO ${DbSchema.pointsLedgerTable}
+  (class_id, student_id, student_name, points, score, source, type, exam_name, date)
+SELECT class_id, student_id, student_name, -points_cost, 0, 'exchange', 'exchange',
+       item_name, exchange_time
+FROM ${DbSchema.exchangeRecordsTable}
+WHERE class_id <> ''
+''');
+      });
+
+      // 账本重建后 students.points 里的旧值全部作废，按班级整体重算一遍。
+      final classIds = await _classRepo.allClassIds();
+      for (final classId in classIds) {
+        await resyncClassPoints(classId);
       }
 
-      // 初始化学生ID自增计数器：扫描所有现有学生ID，找到最大值（只解析文件，不进缓存）
-      int maxId = 0;
-      for (final classId in getAllClassIds()) {
-        try {
-          final content = await File(_getClassFilePath(classId)).readAsString();
-          final data = json.decode(content) as Map<String, dynamic>;
-          final students = data['students'] as List<dynamic>? ?? const [];
-          for (final s in students) {
-            final idStr = s['id']?.toString() ?? '';
-            final idNum = int.tryParse(idStr) ?? 0;
-            if (idNum > maxId) maxId = idNum;
-          }
-        } catch (e) {
-          AppLogger.log('扫描班级 $classId 学生ID失败: $e');
-        }
+      await AppDatabase.instance.writeMeta(DbSchema.metaPointsLedgerRebuiltAt,
+          DateTime.now().toIso8601String());
+      AppLogger.log('积分账本重建完成，共处理 ${classIds.length} 个班级');
+    } catch (e) {
+      AppLogger.log('积分账本重建失败（下次启动重试）: $e');
+    }
+  }
+
+  /// 【性能优化】启动时预加载班级与学生缓存。
+  ///
+  /// SQLite 下一次查询即可取回全部班级名单，不再逐目录读 JSON；
+  /// 学生 ID 自增计数器也由一条聚合查询得出。
+  Future<void> _preloadStudentCache() async {
+    try {
+      await preloadAllClassCaches();
+      if (_activeClass.isNotEmpty) {
+        final students = await loadClassStudentsAsync(_activeClass);
+        AppLogger.log('已预加载活跃班级 $_activeClass：${students.length} 名学生');
       }
+
+      final maxId = await _classRepo.maxStudentId();
       _nextStudentId = maxId + 1;
       AppLogger.log('学生ID自增计数器已初始化: 起始值=$_nextStudentId (最大现有ID=$maxId)');
     } catch (e) {
