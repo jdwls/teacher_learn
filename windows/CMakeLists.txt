@@ -100,6 +100,22 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# SQLite 原生库：sqflite_common_ffi 通过 FFI 加载 sqlite3.dll。
+# 不使用 sqlite3_flutter_libs（其 windows/CMakeLists.txt 在 Flutter 3.16 下
+# 会重复声明 project 导致编译器检测失败），改为把仓库内 windows/sqlite3.dll
+# 直接安装到产物目录（exe 同级的 lib 目录 + 根目录各放一份，兼容两种加载策略）。
+set(SQLITE3_DLL "${CMAKE_CURRENT_SOURCE_DIR}/sqlite3.dll")
+if(EXISTS "${SQLITE3_DLL}")
+  install(FILES "${SQLITE3_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+  install(FILES "${SQLITE3_DLL}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+else()
+  # 数据库是教师端核心依赖：缺 DLL 时打包出来的程序会直接无法使用，
+  # 必须在构建阶段失败，而不是留下一个“能启动但数据全空”的产物。
+  message(FATAL_ERROR "未找到 windows/sqlite3.dll，无法构建可用的教师端")
+endif()
+
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"

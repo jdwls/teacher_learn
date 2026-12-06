@@ -19,6 +19,12 @@ dependencies:
   # 本地存储
   shared_preferences: ^2.2.2
   path_provider: ^2.1.1
+
+  # 本地数据库（SQLite）
+  # 注意：sqflite_common_ffi 2.3.3+ 要求 Dart >=3.3.0，本项目 Dart 3.2.6 只能用 2.3.2
+  # 原生 sqlite3.dll 由 windows/CMakeLists.txt 从 windows/sqlite3.dll 安装到产物目录，
+  # 不使用 sqlite3_flutter_libs（其 CMake 与 Flutter 3.16 不兼容）。
+  sqflite_common_ffi: 2.3.2
   
   # 网络请求
   http: ^1.1.0
@@ -29,6 +35,10 @@ dependencies:
   # UI组件
   cupertino_icons: ^1.0.6
   flutter_svg: ^2.0.9
+
+  # AI 回复的 Markdown 渲染
+  # 注意：0.7.x 要求 Flutter >=3.19，本项目 Flutter 3.16.9 只能锁 0.6.20
+  flutter_markdown: 0.6.20
   
   # 图表
   fl_chart: ^0.66.0
