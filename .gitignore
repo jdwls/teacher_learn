@@ -33,6 +33,12 @@ migrate_working_dir/
 /build/
 /coverage/
 /information/
+/information_backup_*.zip
+/class_backup/
+/.tmp_*
+/1/
+/build.zip
+/db
 /题库/
 /md/
 /test/
