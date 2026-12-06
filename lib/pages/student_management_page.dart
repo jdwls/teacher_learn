@@ -1,12 +1,8 @@
-import 'dart:convert';
 import '../utils/app_logger.dart';
-import 'dart:io';
+import '../utils/class_naming.dart';
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import '../providers/auth_provider.dart';
 import '../theme/app_theme.dart';
 import '../services/http_server_service.dart';
-import '../utils/app_path.dart';
 
 /// 学生管理页面（包含学生管理和班级管理两个Tab）
 class StudentManagementPage extends StatefulWidget {
@@ -38,6 +34,14 @@ class _StudentManagementPageState extends State<StudentManagementPage>
   List<Map<String, dynamic>> _students = [];
   int? _sortColumnIndex;
   bool _sortAscending = true;
+
+  // 【v051】创建班级：年份 + 班号 → 「2026级01班」
+  int _newClassYear = ClassNaming.schoolYearStart();
+  String _newClassNumber = '01班';
+  bool _creatingClass = false;
+  bool _migratingClassNames = false;
+  // 【v053】正在删除的班级（用于按钮禁用与 loading）
+  String? _deletingClassId;
 
   // 编辑区控制器
   Map<String, dynamic>? _editingStudent;
@@ -80,7 +84,7 @@ class _StudentManagementPageState extends State<StudentManagementPage>
       final grade = _extractGrade(classId);
       if (grade.isNotEmpty) gradeSet.add(grade);
     }
-    _grades = gradeSet.toList()..sort();
+    _grades = gradeSet.toList()..sort(ClassNaming.compareGradeLabels);
 
     if (_grades.isNotEmpty) {
       _selectedGrade = _grades.first;
@@ -90,10 +94,8 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     }
   }
 
-  String _extractGrade(String classId) {
-    final match = RegExp(r'^[^\d]+').firstMatch(classId);
-    return match?.group(0) ?? '';
-  }
+  String _extractGrade(String classId) =>
+      ClassNaming.gradeLabelOf(classId) ?? '';
 
   void _updateClassList() {
     if (_selectedGrade == null) return;
@@ -106,12 +108,18 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     }
   }
 
-  void _loadStudents() {
-    if (_selectedClassId == null) {
-      _students = [];
+  Future<void> _loadStudents() async {
+    final classId = _selectedClassId;
+    if (classId == null) {
+      setState(() => _students = []);
       return;
     }
-    _students = _httpService.loadClassStudents(_selectedClassId!);
+    setState(() => _students = _httpService.loadClassStudents(classId));
+    // v050：积分只认 points_ledger，切班/刷新时按当前班级账本重算一次，
+    // 教师端看到的就是「当前选择班级」的积分，而不是历史快照。
+    await _httpService.resyncClassPoints(classId);
+    if (!mounted || _selectedClassId != classId) return;
+    setState(() => _students = _httpService.loadClassStudents(classId));
   }
 
   void _sortStudents(
@@ -153,7 +161,7 @@ class _StudentManagementPageState extends State<StudentManagementPage>
             indicatorSize: TabBarIndicatorSize.label,
             tabs: const [
               Tab(text: '学生管理'),
-              Tab(text: '班级管理'),
+              Tab(text: '创建班级'),
               Tab(text: '积分兑换'),
             ],
           ),
@@ -217,49 +225,315 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     );
   }
 
-  // ==================== Tab 2: 班级管理 ====================
+  // ==================== Tab 2: 创建班级 ====================
 
   Widget _buildClassManagementTab() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth > 700;
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildCreateClassCard(),
+          const SizedBox(height: 16),
+          _buildClassListCard(),
+        ],
+      ),
+    );
+  }
+
+  /// 创建班级卡片：年份 + 班号 → 「2026级01班」
+  Widget _buildCreateClassCard() {
+    final previewClassId = _previewClassId();
+    final yearOptions = ClassNaming.yearOptions();
+    final legacyClasses = _legacyClassIds();
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              if (isWide)
-                _buildWideClassLayout()
-              else
-                _buildNarrowClassLayout(),
+              const Icon(Icons.add_circle_outline,
+                  size: 20, color: AppTheme.primaryBlue),
+              const SizedBox(width: 8),
+              const Text('创建班级',
+                  style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
+                      color: AppTheme.textPrimary)),
+              const Spacer(),
+              if (legacyClasses.isNotEmpty)
+                TextButton.icon(
+                  onPressed: _migratingClassNames
+                      ? null
+                      : () => _showMigrateClassNamesDialog(legacyClasses),
+                  icon: _migratingClassNames
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.drive_file_rename_outline, size: 16),
+                  label: Text('统一为年份命名（${legacyClasses.length}）'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: const Color(0xFFEA580C),
+                  ),
+                ),
             ],
           ),
+          const SizedBox(height: 4),
+          const Text(
+            '按「年份 + 班号」组合班级名，例如 2026级 + 01班 = 2026级01班。'
+            '旧班级（初一/初二/初三）可以用右上角的按钮一次性改成年份命名。',
+            style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: _buildDropdown<int>(
+                  value: _newClassYear,
+                  hint: '年份',
+                  items: yearOptions,
+                  itemLabel: (year) => '$year级',
+                  onChanged: (year) {
+                    if (year != null) setState(() => _newClassYear = year);
+                  },
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildDropdown<String>(
+                  value: _newClassNumber,
+                  hint: '班号',
+                  items: ClassNaming.classNumberOptions(),
+                  itemLabel: (number) => number,
+                  onChanged: (number) {
+                    if (number != null) {
+                      setState(() => _newClassNumber = number);
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 2,
+                child: Container(
+                  height: 40,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF0F7FF),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                        color: AppTheme.primaryBlue.withAlpha(77)),
+                  ),
+                  child: Text(
+                    previewClassId.isEmpty ? '—' : previewClassId,
+                    style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.primaryBlue),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                height: 40,
+                child: ElevatedButton.icon(
+                  onPressed:
+                      _creatingClass || previewClassId.isEmpty
+                          ? null
+                          : _createClass,
+                  icon: _creatingClass
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add, size: 16),
+                  label: const Text('创建'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primaryBlue,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _previewClassId() {
+    final number = int.tryParse(_newClassNumber.replaceAll('班', ''));
+    if (number == null) return '';
+    return ClassNaming.format(_newClassYear, number);
+  }
+
+  /// 还没改成「年份 + 级」命名的旧班级
+  List<String> _legacyClassIds() {
+    return _allClassIds
+        .where((id) =>
+            !ClassNaming.isYearStyle(id) &&
+            ClassNaming.legacyGradeIndexOf(id) != null)
+        .toList();
+  }
+
+  Future<void> _createClass() async {
+    final classId = _previewClassId();
+    if (classId.isEmpty || _creatingClass) return;
+    setState(() => _creatingClass = true);
+    try {
+      final created = await _httpService.createClass(classId);
+      if (!mounted) return;
+      if (!created) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('班级「$classId」已存在'),
+            backgroundColor: Colors.orange,
+          ),
         );
-      },
-    );
-  }
-
-  /// 宽屏布局：左侧班级列表，右侧操作面板
-  Widget _buildWideClassLayout() {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // 左侧：班级列表
-        Expanded(
-          flex: 3,
-          child: _buildClassListCard(),
+        return;
+      }
+      await _loadClassData();
+      if (!mounted) return;
+      final grade = ClassNaming.gradeLabelOf(classId);
+      setState(() {
+        if (grade != null && _grades.contains(grade)) _selectedGrade = grade;
+        _selectedClassId = classId;
+        _editSelectedClassId = classId;
+      });
+      await _loadStudents();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已创建 $classId，可以开始添加学生'),
+          backgroundColor: const Color(0xFF10B981),
         ),
-      ],
+      );
+    } finally {
+      if (mounted) setState(() => _creatingClass = false);
+    }
+  }
+
+  /// 把旧命名（初一/初二/初三）一次性改成「年份 + 级」
+  void _showMigrateClassNamesDialog(List<String> legacyClasses) {
+    final mapping = <String, String>{};
+    for (final classId in legacyClasses) {
+      final target = ClassNaming.yearStyleOf(classId);
+      if (target != null) mapping[classId] = target;
+    }
+    if (mapping.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没有需要改名班级')),
+      );
+      return;
+    }
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('统一为年份命名'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '下面的班级会按当前学年改名，学生名单与历史成绩、错题、积分记录会一起迁到新班级：',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 260),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final entry in mapping.entries)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Text(
+                            '${entry.key}  →  ${entry.value}',
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '改名后如果首页或学生端还记着旧班级名，会自动回退到第一个可用班级，'
+                '重新选一次即可。',
+                style:
+                    TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _migrateClassNames(mapping);
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFEA580C),
+              foregroundColor: Colors.white,
+            ),
+            child: Text('确认改名（${mapping.length} 个）'),
+          ),
+        ],
+      ),
     );
   }
 
-  /// 窄屏布局：上下排列
-  Widget _buildNarrowClassLayout() {
-    return Column(
-      children: [
-        _buildClassListCard(),
-      ],
-    );
+  Future<void> _migrateClassNames(Map<String, String> mapping) async {
+    setState(() => _migratingClassNames = true);
+    final failed = <String>[];
+    var renamed = 0;
+    try {
+      for (final entry in mapping.entries) {
+        final ok = await _httpService.renameClass(entry.key, entry.value);
+        if (ok) {
+          renamed++;
+        } else {
+          failed.add('${entry.key} → ${entry.value}');
+        }
+      }
+      await _loadClassData();
+      if (!mounted) return;
+      final message = failed.isEmpty
+          ? '已改名 $renamed 个班级'
+          : '已改名 $renamed 个，失败 ${failed.length} 个：${failed.join('、')}'
+              '（目标班级可能已有学生）';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor:
+              failed.isEmpty ? const Color(0xFF10B981) : Colors.orange,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _migratingClassNames = false);
+    }
   }
 
   Widget _buildClassListCard() {
@@ -336,7 +610,7 @@ class _StudentManagementPageState extends State<StudentManagementPage>
                     crossAxisCount: crossAxisCount,
                     crossAxisSpacing: 12,
                     mainAxisSpacing: 12,
-                    mainAxisExtent: 140,
+                    mainAxisExtent: 104,
                   ),
                   itemCount: _allClassIds.length,
                   itemBuilder: (context, index) {
@@ -352,8 +626,6 @@ class _StudentManagementPageState extends State<StudentManagementPage>
 
   Widget _buildClassCard(String classId) {
     final students = _httpService.loadClassStudents(classId);
-    final nextClassId = _getNextGradeClass(classId);
-    final canUpgrade = nextClassId != null;
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -362,14 +634,15 @@ class _StudentManagementPageState extends State<StudentManagementPage>
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
+      child: Stack(
         children: [
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
                   color: AppTheme.primaryBlue.withAlpha(26),
                   borderRadius: BorderRadius.circular(8),
@@ -380,327 +653,44 @@ class _StudentManagementPageState extends State<StudentManagementPage>
                         fontSize: 14,
                         color: AppTheme.primaryBlue)),
               ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              const Icon(Icons.people, size: 16, color: AppTheme.textSecondary),
-              const SizedBox(width: 4),
-              Text('${students.length} 名学生',
-                  style: const TextStyle(
-                      fontSize: 13, color: AppTheme.textSecondary)),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (canUpgrade)
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: () => _showUpgradeClassDialog(classId, nextClassId),
-                icon: const Icon(Icons.upgrade, size: 16),
-                label: Text('升级到 $nextClassId'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFEA580C),
-                  foregroundColor: Colors.white,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-              ),
-            )
-          else
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              decoration: BoxDecoration(
-                color: Colors.grey[200],
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Center(
-                child: Text('最高年级，无法升级',
-                    style:
-                        TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// 获取升级后的班级名称
-  String? _getNextGradeClass(String classId) {
-    final match = RegExp(r'^(初[一二三])(\d+班)$').firstMatch(classId);
-    if (match == null) return null;
-    final grade = match.group(1)!;
-    final classNum = match.group(2)!;
-    switch (grade) {
-      case '初一':
-        return '初二$classNum';
-      case '初二':
-        return '初三$classNum';
-      default:
-        return null;
-    }
-  }
-
-  /// 显示班级升级确认对话框
-  void _showUpgradeClassDialog(String oldClassId, String newClassId) {
-    final students = _httpService.loadClassStudents(oldClassId);
-
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认升级班级'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF3B82F6).withAlpha(26),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(oldClassId,
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Icon(Icons.people,
+                      size: 16, color: AppTheme.textSecondary),
+                  const SizedBox(width: 4),
+                  Text('${students.length} 名学生',
                       style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF3B82F6))),
-                ),
-                const SizedBox(width: 8),
-                const Icon(Icons.arrow_forward, color: AppTheme.textSecondary),
-                const SizedBox(width: 8),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF10B981).withAlpha(26),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(newClassId,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF10B981))),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              '此操作将把 ${students.length} 名学生从 $oldClassId 升级到 $newClassId',
-              style:
-                  const TextStyle(fontSize: 13, color: AppTheme.textSecondary),
-            ),
-            if (students.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF8FAFC),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  '学生: ${students.map((s) => s['name'] ?? '').join('、')}',
-                  style: const TextStyle(fontSize: 12),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                ),
+                          fontSize: 13, color: AppTheme.textSecondary)),
+                ],
               ),
             ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
           ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _upgradeClass(oldClassId, newClassId);
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFEA580C),
-              foregroundColor: Colors.white,
+          // 【v053】删除班级：先打包备份再清除，备份结果不在界面展示
+          Positioned(
+            top: 0,
+            right: 0,
+            child: IconButton(
+              onPressed: _deletingClassId == classId
+                  ? null
+                  : () => _confirmDeleteClass(classId, students.length),
+              icon: _deletingClassId == classId
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.delete_outline, size: 18),
+              color: const Color(0xFFDC2626),
+              tooltip: '删除班级',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              visualDensity: VisualDensity.compact,
             ),
-            child: const Text('确认升级'),
           ),
         ],
       ),
     );
-  }
-
-  /// 迁移班级目录下除 use_list.json 外的数据文件
-  /// （小测成绩表 / 中英文打字成绩表 / 错题记录 / 积分增加详细表 及其 .bak 备份）
-  /// 目标文件不存在则直接复制；已存在则合并 records 数组并按提交标识去重。
-  Future<void> _migrateClassDataFiles(
-      String oldClassId, String newClassId) async {
-    final oldDir = Directory('${AppPath.informationDir}/$oldClassId');
-    if (!oldDir.existsSync()) return;
-
-    final newDir = Directory('${AppPath.informationDir}/$newClassId');
-    if (!newDir.existsSync()) {
-      newDir.createSync(recursive: true);
-    }
-
-    for (final entity in oldDir.listSync()) {
-      if (entity is! File) continue;
-      final name = entity.path.split(Platform.pathSeparator).last;
-      // use_list.json 由 replaceClassStudents 统一重写，跳过
-      if (name == 'use_list.json') continue;
-
-      try {
-        final target = File('${newDir.path}${Platform.pathSeparator}$name');
-        if (!target.existsSync()) {
-          await entity.copy(target.path);
-          continue;
-        }
-
-        // 目标已存在：合并 records（结构不匹配时保守跳过，不覆盖已有数据）
-        final oldData = json.decode(await entity.readAsString());
-        final newData = json.decode(await target.readAsString());
-        if (oldData is Map &&
-            newData is Map &&
-            oldData['records'] is List &&
-            newData['records'] is List) {
-          final merged = <Map<String, dynamic>>[];
-          final seen = <String>{};
-          for (final r in (newData['records'] as List).whereType<Map>()) {
-            final record = Map<String, dynamic>.from(r);
-            merged.add(record);
-            final key = (record['submission_id'] ?? record['submit_time'] ?? '')
-                .toString();
-            if (key.isNotEmpty) seen.add(key);
-          }
-          for (final r in (oldData['records'] as List).whereType<Map>()) {
-            final record = Map<String, dynamic>.from(r);
-            final key = (record['submission_id'] ?? record['submit_time'] ?? '')
-                .toString();
-            if (key.isNotEmpty && seen.contains(key)) continue;
-            merged.add(record);
-            if (key.isNotEmpty) seen.add(key);
-          }
-          newData['records'] = merged;
-          final tmp = File('${target.path}.migrate.tmp');
-          await tmp.writeAsString(
-              const JsonEncoder.withIndent('  ').convert(newData),
-              flush: true);
-          json.decode(await tmp.readAsString());
-          await tmp.rename(target.path);
-        } else {
-          AppLogger.log('班级数据迁移：跳过合并（结构不匹配）$name');
-        }
-      } catch (e) {
-        AppLogger.log('班级数据迁移失败 $name: $e');
-      }
-    }
-  }
-
-  /// 执行班级升级
-  Future<void> _upgradeClass(String oldClassId, String newClassId) async {
-    // 提前捕获 Provider，避免 await 之后再使用 context
-    final authProvider = context.read<AuthProvider>();
-    try {
-      // 检查目标班级是否已存在
-      final newClassDir = Directory('${AppPath.informationDir}/$newClassId');
-      if (newClassDir.existsSync()) {
-        final existingStudents = _httpService.loadClassStudents(newClassId);
-        if (existingStudents.isNotEmpty) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('目标班级已存在学生数据，无法升级，请先处理目标班级'),
-                backgroundColor: Colors.red,
-              ),
-            );
-          }
-          return;
-        }
-      }
-
-      final students = _httpService.loadClassStudents(oldClassId);
-
-      final copiedStudents = students
-          .map((s) => Map<String, dynamic>.from(s)..['class_id'] = newClassId)
-          .toList();
-
-      // 【数据迁移】先把旧班级目录下的成绩/错题/积分等文件搬到新班级目录，
-      // 再写名单、删旧目录，避免升级时丢失历史数据。
-      try {
-        await _migrateClassDataFiles(oldClassId, newClassId);
-      } catch (e) {
-        AppLogger.log('班级数据迁移异常: $e');
-      }
-
-      // 先完整写入并确认新班级文件成功，再删除旧班级。
-      if (!await _httpService.replaceClassStudents(
-          newClassId, copiedStudents)) {
-        throw Exception('新班级数据持久化失败，已保留旧班级');
-      }
-      if (students.isEmpty) {
-        final dir = Directory('${AppPath.informationDir}/$newClassId');
-        if (!dir.existsSync()) {
-          dir.createSync(recursive: true);
-        }
-        final newData = {
-          'class_id': newClassId,
-          'students': [],
-          'updated_at': DateTime.now().toIso8601String(),
-        };
-        final file = File('${dir.path}/use_list.json');
-        await file
-            .writeAsString(const JsonEncoder.withIndent('  ').convert(newData));
-      }
-
-      // 删除旧班级目录
-      final oldDir = Directory('${AppPath.informationDir}/$oldClassId');
-      if (oldDir.existsSync()) {
-        oldDir.deleteSync(recursive: true);
-      }
-
-      // 清除缓存
-      _httpService.clearStudentCache(oldClassId);
-      _httpService.clearStudentCache(newClassId);
-
-      // 若升级的是当前班级，同步更新"当前班级"的两个来源：
-      // 1) 服务端活跃班级（登录/自动登录只在活跃班级内查找学生）
-      // 2) 首页保存的班级选择（否则回到首页后同步按钮会把已删除的旧班级重新设为活跃班级）
-      final currentSelected = authProvider.selectedClassLabel ?? '初一01班';
-      if (_httpService.activeClass == oldClassId ||
-          currentSelected == oldClassId) {
-        _httpService.setActiveClass(newClassId);
-        await authProvider.setSelectedClass(newClassId);
-      }
-
-      // 刷新界面
-      setState(() {
-        _loadClassData();
-        _loadStudents();
-      });
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content:
-                Text('$oldClassId → $newClassId 升级成功（${students.length}名学生）'),
-            backgroundColor: const Color(0xFF10B981),
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('升级失败: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
-    }
   }
 
   // ==================== 共用组件 ====================
@@ -742,7 +732,7 @@ class _StudentManagementPageState extends State<StudentManagementPage>
         IconButton(
           onPressed: () async {
             // 【热更新】重新从磁盘读取当前班级学生数据（缓存强制失效），
-            // 手工编辑 use_list.json 后点刷新也能立即看到最新名单
+            // 从数据库重新读取名单后点刷新即可看到最新数据
             if (_selectedClassId != null) {
               await _httpService.refreshClassFromDisk(_selectedClassId!);
             }
@@ -1104,7 +1094,9 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     // 异步用账本权威积分刷新输入框，避免把过期的显示值误当成目标值保存
     final studentId = student['id']?.toString() ?? '';
     if (studentId.isEmpty) return;
-    _httpService.getStudentAuthoritativePoints(studentId).then((points) {
+    _httpService
+        .getStudentAuthoritativePoints(studentId, classId: _selectedClassId)
+        .then((points) {
       if (!mounted || points == null) return;
       if (_editingStudent?['id']?.toString() != studentId) return;
       setState(() => _editPointsController.text = '$points');
@@ -1152,9 +1144,9 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     final studentId = _editingStudent!['id']?.toString() ?? '';
 
     // 以账本重算后的积分为基准，避免直接改 points 被后续成绩同步覆盖
-    final oldAuthoritativePoints =
-        await _httpService.getStudentAuthoritativePoints(studentId) ??
-            _studentPoints(_editingStudent!);
+    final oldAuthoritativePoints = await _httpService
+            .getStudentAuthoritativePoints(studentId, classId: newClassId) ??
+        _studentPoints(_editingStudent!);
 
     final updatedStudent = Map<String, dynamic>.from(_editingStudent!);
     updatedStudent['name'] = name;
@@ -1165,45 +1157,42 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     updatedStudent['points'] = oldAuthoritativePoints;
     updatedStudent['class_id'] = newClassId;
 
-    if (oldClassId != null && oldClassId != newClassId) {
-      // 从旧班级移除学生
-      final oldStudents = _httpService.loadClassStudents(oldClassId);
-      final remaining = oldStudents
-          .where((s) => s['id'] != updatedStudent['id'])
-          .map((s) => Map<String, dynamic>.from(s))
-          .toList();
-      // 【热更新】一次性重构旧班级列表并立即写盘（替换原先逐个学生的循环保存，
-      // 避免多轮 I/O 与脏数据残留）
-      if (!await _httpService.replaceClassStudents(oldClassId, remaining)) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('旧班级数据更新失败，未完成跨班级移动'),
-                backgroundColor: Colors.red),
-          );
-        }
-        return;
+    // 跨班移动：单事务（旧班删除 + 新班写入）；同班保存走 UPSERT
+    final isMovingClass = oldClassId != null && oldClassId != newClassId;
+    final saved = isMovingClass
+        ? await _httpService.moveStudentToClass(
+            oldClassId: oldClassId,
+            newClassId: newClassId,
+            student: updatedStudent,
+          )
+        : await _httpService.saveStudentToClass(newClassId, updatedStudent);
+    if (!saved) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('学生信息保存失败，请稍后重试'),
+              backgroundColor: Colors.red),
+        );
       }
+      return;
     }
-
-    await _httpService.saveStudentToClass(newClassId, updatedStudent);
-    // 【热更新】保存修改后立即落盘并同步缓存，学生端登录/查分即时拿到最新数据
+    // 写入已即时落库，这里仅同步缓存
     await _httpService.flushClassStudentsNow(newClassId);
-    if (oldClassId != null && oldClassId != newClassId) {
+    if (isMovingClass) {
       await _httpService.flushClassStudentsNow(oldClassId);
     }
 
     // 积分变化统一写入「积分调整表」并重算总积分。
     // 跨班移动时账本记录在新班级，必须在移动落盘后再计算调整量。
-    final isMovingClass = oldClassId != null && oldClassId != newClassId;
     if (isMovingClass || points != oldAuthoritativePoints) {
       final newAuthoritativePoints =
-          await _httpService.getStudentAuthoritativePoints(studentId) ??
+          await _httpService.getStudentAuthoritativePoints(studentId,
+                  classId: newClassId) ??
               oldAuthoritativePoints;
       final pointsDelta = points - newAuthoritativePoints;
       if (pointsDelta != 0) {
-        final result =
-            await _httpService.updateStudentPoints(studentId, pointsDelta);
+        final result = await _httpService
+            .updateStudentPoints(studentId, pointsDelta, classId: newClassId);
         if (result == null) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -1268,14 +1257,24 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     final classId = student['class_id'] as String? ?? _selectedClassId;
     if (classId == null) return;
 
-    final students = _httpService.loadClassStudents(classId);
-    students.removeWhere((s) => s['id'] == student['id']);
+    // 复制一份再修改，避免写库失败时缓存已被提前删除
+    final students = _httpService
+        .loadClassStudents(classId)
+        .map((s) => Map<String, dynamic>.from(s))
+        .where((s) => s['id'] != student['id'])
+        .toList();
 
     final success = await _httpService.replaceClassStudents(classId, students);
     if (!success) {
-      throw Exception('学生删除后班级数据保存失败');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('学生删除后班级数据保存失败'), backgroundColor: Colors.red),
+        );
+      }
+      return;
     }
-    // 【热更新】删除学生后确保磁盘与缓存一致（当前班级已是最新，防止遗留脏数据）
+    // 写入已即时落库，这里仅同步缓存
     await _httpService.flushClassStudentsNow(classId);
 
     if (_editingStudent != null && _editingStudent!['id'] == student['id']) {
@@ -1295,8 +1294,91 @@ class _StudentManagementPageState extends State<StudentManagementPage>
     }
   }
 
-  // ==================== 通用组件 ====================
+  // ==================== 删除班级（v053） ====================
 
+  /// 删除班级二次确认
+  ///
+  /// 文案要如实说明：会先备份、备份不展示、删除后无法从界面恢复。
+  void _confirmDeleteClass(String classId, int studentCount) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认删除班级'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('确定删除班级 [$classId]？'),
+            const SizedBox(height: 8),
+            Text(
+              '该班级共 $studentCount 名学生，删除后学生名单、成绩、'
+              '打字记录、积分与错题会一起清除，界面上无法恢复。',
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '删除前会自动为该班级生成一份数据备份（保存在程序目录的 '
+              'class_backup 文件夹，不在界面显示）。',
+              style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: AppTheme.dangerButtonStyle,
+            child: const Text('备份并删除'),
+          ),
+        ],
+      ),
+    ).then((confirmed) {
+      if (confirmed == true) _deleteClass(classId);
+    });
+  }
+
+  Future<void> _deleteClass(String classId) async {
+    if (_deletingClassId != null) return;
+    setState(() => _deletingClassId = classId);
+    try {
+      final backupPath = await _httpService.deleteClassWithBackup(classId);
+      if (!mounted) return;
+
+      if (backupPath == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('删除失败：班级数据备份没能生成，已保留原有数据'),
+            backgroundColor: Colors.red,
+          ),
+        );
+        return;
+      }
+
+      setState(() {
+        _allClassIds = _allClassIds.where((id) => id != classId).toList();
+        if (_selectedClassId == classId) {
+          _selectedClassId = null;
+          _students = [];
+        }
+      });
+      await _loadClassData();
+      if (!mounted) return;
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已删除班级 $classId（数据已备份）'),
+          backgroundColor: const Color(0xFF10B981),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _deletingClassId = null);
+    }
+  }
+
+  // ==================== 通用组件 ====================
   Widget _buildDropdown<T>({
     required T? value,
     required String hint,
@@ -1813,14 +1895,9 @@ class _StudentManagementPageState extends State<StudentManagementPage>
       'items': _exchangeItems,
       'exchange_records': _exchangeRecords,
     };
-    _httpService.pointsExchangeConfig = config;
-    // 直接调用保存方法
+    // 写入 SQLite（内部会刷新 pointsExchangeConfig 快照）
     try {
-      final file = File(_httpService.pointsExchangeConfigPath);
-      final dir = file.parent;
-      if (!await dir.exists()) await dir.create(recursive: true);
-      await file
-          .writeAsString(const JsonEncoder.withIndent('  ').convert(config));
+      await _httpService.replaceExchangeConfig(config);
     } catch (e) {
       AppLogger.log('保存积分兑换配置失败: $e');
     }
