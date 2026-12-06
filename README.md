@@ -204,6 +204,7 @@
 | **window_manager** | ^0.3.7（窗口管理） |
 | **shelf / shelf_router** | HTTP API 服务 |
 | **shared_preferences / path_provider** | 配置与应用数据目录支持 |
+| **sqflite_common_ffi** | ^2.3.2（本地 SQLite 数据库；原生 `sqlite3.dll` 随 `windows/` 打包） |
 | **file_picker** | 文件选择与导入 |
 | **crypto** | 在线升级文件 MD5 校验 |
 | **intl / uuid / path** | 日期格式化、标识生成与路径处理 |
@@ -229,7 +230,8 @@
 | `ServerService` | 学生端 Socket 通信服务（默认端口 20021） |
 | `QuestionBankService` | 题库文件管理 |
 | `ImageService` | 图片上传与管理 |
-| `TypingArticleService` | 打字文章管理 |
+| `TypingArticleService` | 打字文章管理（SQLite） |
+| `AppDatabase` / `repositories/*` | SQLite 数据库与数据仓库（学生、成绩、积分、兑换、AI、配置） |
 
 ---
 
@@ -319,6 +321,12 @@ build/windows/x64/runner/Release/
 
 班级、成绩、错题、课表、题库和打字文章等业务数据以 JSON 文件形式保存。开发环境的数据目录包括项目根目录下的 `information/` 和 `题库/`；实际运行时的读写位置由应用路径工具根据运行环境确定。发布后请备份应用数据目录，升级或迁移应用时不要只复制可执行文件。
 
+> 教师端业务数据（学生名单 / 成绩 / 积分 / 错题 / 兑换 / AI / 日志）已迁移到 `information/teacher.db`（SQLite）。启动时按以下顺序初始化：
+> 1. 打开数据库（`v1 → v2` 结构迁移）
+> 2. **结构自检**：与 `DbSchema` 逐表逐列比对，不一致则按定义重建（数据按同名同列迁移）
+> 3. 旧 JSON 一次性导入（已导入过则跳过）
+> 4. 结构一致后把 `information/` 压缩为同级 `information_backup_<时间戳>.zip`（保留最近 3 份）
+
 ### 班级数据结构
 
 每个班级目录包含：
@@ -342,9 +350,11 @@ build/windows/x64/runner/Release/
 
 | 文件/目录 | 说明 |
 |------|------|
-| `information/manage/online_update_config.json` | 升级配置：`enabled`（总开关）、`force_update`（强制升级）、`file_name`（选中升级包，自动扫描回填）、`target_version`（教师输入的目标版本）、`updated_at` |
-| `information/manage/student_versions.json` | 学生版本上报汇总（`student_id → 当前版本`），驱动"学生端版本分布"展示 |
+| `information/manage/online_update_config.json` | 升级配置：`enabled`（总开关）、`force_update`（强制升级）、`file_name`（选中升级包，自动扫描回填）、`target_version`（教师输入的目标版本）、`updated_at`（已迁移至 SQLite `config_kv.online_update_config`） |
 | `student_online_update/` | 整包升级目录，只允许放置 `.zip`（例如由 `build_release.ps1` 打包的 `student_x.y.z.zip`），无需 `version.json` |
+| `information_backup_yyyyMMdd_HHmmss.zip` | 数据库结构自检通过后自动生成的 `information/` 压缩备份（保留最近 3 份） |
+
+> 学生端版本上报不落库：学生端每次启动都会请求 `/api/student-update/check` 上报 `current_version`，教师端只在内存中维护 `student_id → 版本` 映射（教师端重启后等学生再次上报即可恢复「学生端版本分布」）。
 
 ---
 
